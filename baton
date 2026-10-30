@@ -7,16 +7,21 @@ import argparse
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 import math
 import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 from typing import Dict, Iterator, List, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 
 
@@ -213,6 +218,24 @@ def load_config() -> Config:
                 not isinstance(options[key], str) or not options[key] or "\x00" in options[key]
             ):
                 raise BatonError("Seat '{}' option '{}' must be a nonempty string.".format(name, key))
+        if options["adapter"] == "openai":
+            if "model" not in options:
+                raise BatonError("Seat '{}' requires a model.".format(name))
+            try:
+                base_url = options.get("base_url")
+                url = urllib.parse.urlsplit(base_url) if isinstance(base_url, str) else None
+                valid_url = (
+                    url is not None and url.scheme in ("http", "https") and url.hostname
+                    and url.port != 0 and url.username is None and url.password is None
+                    and not url.query and not url.fragment
+                    and not re.search(r"[\s\x00-\x1f\x7f]", base_url)
+                )
+            except ValueError:
+                valid_url = False
+            if not valid_url:
+                raise BatonError("Seat '{}' base_url must be an http(s) URL without credentials, query or fragment.".format(name))
+            if not isinstance(options.get("params", {}), dict):
+                raise BatonError("Seat '{}' params must be an object.".format(name))
         extra = options.get("extra_args", [])
         if not isinstance(extra, list) or any(
             not isinstance(item, str) or "\x00" in item for item in extra
@@ -424,7 +447,87 @@ class OpenCodeAdapter(Adapter):
         return Reply(text, req.session_id if session_id is None else session_id)
 
 
-ADAPTERS = {"codex": CodexAdapter(), "claude": ClaudeAdapter(), "opencode": OpenCodeAdapter()}
+class OpenAIAdapter(Adapter):
+    name = "openai"
+    stateful = False
+
+    def fail(self, req: Request, message: str) -> AdapterError:
+        return AdapterError("openai: " + message)
+
+    def run(self, req: Request) -> Reply:
+        if req.write:
+            raise self.fail(req, "--write is not supported")
+        key_env = req.options.get("key_env")
+        key = os.environ.get(key_env, "") if key_env else ""
+        if key_env and not key:
+            raise self.fail(req, "environment variable '{}' is unset or empty".format(key_env))
+
+        def redact(text: str) -> str:
+            return text.replace(key, "[redacted]") if key else text
+
+        prompt = req.prompt.replace(
+            "Working directory: {}\n".format(req.cwd),
+            "You cannot read files or run commands; answer from this log.\n", 1,
+        )
+        body = dict(req.options.get("params", {}))
+        body.update(model=req.model, messages=[{"role": "user", "content": prompt}], stream=False)
+        if req.effort is not None:
+            body["reasoning_effort"] = req.effort
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        try:
+            request = urllib.request.Request(
+                req.options["base_url"].rstrip("/") + "/chat/completions",
+                data=json.dumps(body, allow_nan=False).encode("utf-8"), headers=headers,
+                method="POST",
+            )
+            try:
+                response = urllib.request.urlopen(request, timeout=req.timeout)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                status = response.status
+                raw = response.read()
+        except (TimeoutError, socket.timeout):
+            raise self.fail(req, "timed out after {} seconds".format(req.timeout)) from None
+        except urllib.error.URLError as error:
+            if isinstance(error.reason, (TimeoutError, socket.timeout)):
+                raise self.fail(req, "timed out after {} seconds".format(req.timeout)) from None
+            raise self.fail(req, "request failed: {}".format(redact(str(error.reason))[:200])) from None
+        except (OSError, ValueError, HTTPException):
+            raise self.fail(req, "invalid request or connection failure") from None
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeError):
+            if 200 <= status < 300:
+                raise self.fail(req, "response is not valid JSON") from None
+            data = None
+        if not 200 <= status < 300:
+            error = data.get("error") if isinstance(data, dict) else None
+            message = error.get("message") if isinstance(error, dict) else None
+            detail = ": " + redact(message)[:500] if isinstance(message, str) else ""
+            raise self.fail(req, "HTTP {}{}".format(status, detail))
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise self.fail(req, "response has no message content") from None
+        if isinstance(content, list):
+            content = "".join(
+                part["text"] for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            raise self.fail(req, "invalid message content")
+        return Reply(redact(content), None)
+
+
+ADAPTERS = {
+    "codex": CodexAdapter(), "claude": ClaudeAdapter(), "opencode": OpenCodeAdapter(),
+    "openai": OpenAIAdapter(),
+}
 
 
 def load_entries(directory: Path) -> List[Entry]:
@@ -528,7 +631,7 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> None:
         number = entries[-1].number + 1 if entries else 1
         request = Entry(number, sender, targets, content)
         entries.append(request)
-        session_id = read_value(directory / "sessions" / target) or None
+        session_id = (read_value(directory / "sessions" / target) or None) if adapter.stateful else None
         continued = adapter.stateful and session_id is not None
         seen = read_number(directory / "seen" / target) if continued else 0
         prompt = make_prompt(tag, sender, cwd, entries, continued, seen, args.write)
@@ -560,9 +663,7 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> None:
                 pending.unlink(missing_ok=True)
                 raise
             failure = error
-        updates = []
-        if adapter.stateful:
-            updates.append((directory / "sessions" / target, reply.session_id + "\n"))
+        updates = [(directory / "sessions" / target, reply.session_id + "\n" if adapter.stateful else None)]
         if not saved_cwd:
             updates.append((directory / "cwd", str(cwd) + "\n"))
         updates += [
@@ -572,7 +673,10 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> None:
         ]
         for path, value in updates:
             try:
-                atomic_write(path, value.encode("utf-8"))
+                if value is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, value.encode("utf-8"))
             except BaseException as error:
                 if failure is None:
                     failure = error
@@ -607,7 +711,7 @@ def log_tag(args: argparse.Namespace, home: Path) -> None:
         sys.stdout.write(entry.formatted())
 
 
-def list_tags(home: Path) -> None:
+def list_tags(home: Path, config: Config) -> None:
     if not home.is_dir():
         return
     for directory in sorted(home.iterdir()):
@@ -618,7 +722,8 @@ def list_tags(home: Path) -> None:
         sessions = directory / "sessions"
         if sessions.is_dir():
             for path in sorted(sessions.iterdir()):
-                if path.is_file():
+                adapter = ADAPTERS.get(config.seats.get(path.name, {}).get("adapter"))
+                if path.is_file() and (adapter is None or adapter.stateful):
                     print("    {}  {}".format(path.name, read_value(path)))
 
 
@@ -683,7 +788,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.command == "log":
             log_tag(args, home)
         elif args.command == "list":
-            list_tags(home)
+            list_tags(home, config)
         elif args.command == "reset":
             reset(args, home, config)
         elif args.command == "seats":

@@ -1,9 +1,10 @@
 # baton
 
 Pass requests between AI coding agents in named, persistent conversations
-(tags). Each seat keeps its own agent session; everyone shares a plain-file
-log. Supports the Claude Code, Codex, and OpenCode CLIs, one target per send.
-Requires Python 3.9+ and the target CLI on `PATH`; no Python packages.
+(tags). CLI seats keep their own agent sessions; everyone shares a plain-file
+log. Supports Claude Code, Codex, OpenCode, and OpenAI-compatible APIs, one
+target per send. Requires Python 3.9+; CLI seats need the target CLI on `PATH`.
+No Python packages are needed.
 Works on macOS and Linux.
 
 ## Install
@@ -45,11 +46,11 @@ over built-in options by key. Example from [DESIGN.md](DESIGN.md):
 }
 ```
 
-HTTP API and dsh adapters are planned; sending to them currently
-reports an error. Seats can also set `extra_args` (strings appended to CLI
+The dsh adapter is planned; sending to it currently reports an error.
+Seats can also set `extra_args` (strings appended to CLI
 options), `env` (child environment overrides), and Codex `service_tier`.
 `--model` and `--effort` override seat options for one send. Never put secrets
-in config; `key_env` names an environment variable for future API adapters and
+in config; `key_env` names an environment variable for API adapters and
 is never expanded into stored options.
 Seat names allow ASCII letters, digits, and underscores (`[A-Za-z0-9_]+`).
 `baton seats` displays environment variable names, never their values.
@@ -75,6 +76,42 @@ does not deny.**
 The OpenCode skill sends with `--from opencode`; add
 `"opencode": {"adapter": "opencode"}` to `seats` to use it. Built-in seats remain
 `claude` and `codex`.
+
+## OpenAI-compatible APIs
+
+Use `openai` for any HTTP(S) chat completions endpoint, including local models:
+
+```json
+{
+  "seats": {
+    "ds_api": {"adapter": "openai", "base_url": "https://api.deepseek.com/v1",
+               "model": "deepseek-v4.1-flash", "key_env": "DEEPSEEK_API_KEY"},
+    "local": {"adapter": "openai", "base_url": "http://localhost:1234/v1",
+              "model": "your-local-model", "params": {"temperature": 0.2}}
+  }
+}
+```
+
+Set `DEEPSEEK_API_KEY` in the environment before using `ds_api`. `key_env` is
+optional; without it, no Authorization header is sent. When configured, an
+unset or empty key fails with the variable's name. The key is never stored or
+printed, including if the endpoint echoes it in a reply or error.
+
+`base_url` and `model` are required. Use a base URL without credentials, query,
+or fragment; baton appends `/chat/completions`. Requests use urllib and
+`timeout_sec`. `params` adds JSON body options; baton's model, single user
+message, and `stream: false` take precedence. `effort` sets `reasoning_effort`,
+overriding that parameter when supplied.
+
+API seats are stateless: every send includes the full tag log in a new-session
+prompt, and no session id is saved or listed. The model answers from the log
+and cannot read files or run commands. Include relevant code in your request.
+`--write` is rejected.
+
+```sh
+baton send --from codex --to ds_api --tag review --note 'Review the code in this log.'
+baton send --from claude --to local --tag local_review --body - < question.txt
+```
 
 ## Usage
 
@@ -151,4 +188,5 @@ python3 -m py_compile baton
 bash -n install.sh
 ```
 
-Tests use isolated temporary homes and fake CLIs, with no network access.
+Tests use isolated temporary homes, fake CLIs, and a local HTTP server in a
+background thread. They make no external network calls.

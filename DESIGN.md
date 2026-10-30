@@ -165,7 +165,7 @@ failure (tail 20 lines).
 | codex | `codex exec --json --skip-git-repo-check -o FILE -s read-only -C CWD -` | `codex exec resume SID … -c sandbox_mode="…" -` | first `thread_id` in JSONL | `read-only` | `workspace-write` |
 | claude | `claude -p --output-format text --session-id UUID` | `claude -p … -r UUID` | uuid4 made by baton | `--permission-mode dontAsk --disallowedTools "Edit Write NotebookEdit"` | `--permission-mode acceptEdits` |
 | opencode | `opencode run --format json --agent plan --title "[baton #TAG] request from FROM" [-m M]`, prompt on stdin | `… --session SID` (no `--title`) | `sessionID` of the events | `--agent plan` | `--agent build --auto` |
-| openai (stage 4) | POST `{base_url}/chat/completions` via urllib | stateless: full log resent | none | text only, never edits | not supported (error) |
+| openai | POST `{base_url}/chat/completions` via urllib, non-streaming | stateless: full log resent | none | text only | not supported: `--write` is an error |
 | dsh (stage 5) | headless `dsh --profile … --patch …`, JSON-RPC over stdio | session id | baton-made | TBD in stage 5 | |
 
 - codex: `model` → `-m`, `effort` → `-c model_reasoning_effort="E"`, seat
@@ -179,6 +179,17 @@ failure (tail 20 lines).
   options `agent_read` / `agent_write` override `plan` / `build`. Write mode
   has no sandbox in OpenCode (`--auto` approves whatever its config does not
   deny); README must say so.
+- openai: seat options `base_url` (required), `model` (required), `key_env`
+  (optional; name of the env var holding the key, sent as
+  `Authorization: Bearer`; error naming the variable if it is unset or empty),
+  `params` (optional object merged into the request body, e.g. temperature).
+  `effort` → body `reasoning_effort`. One user message = the full new-session
+  prompt. Reply = `choices[0].message.content` (string, or the joined `text`
+  of a list of parts). HTTP errors report status and the body's
+  `error.message` (truncated to 500 chars); never print request headers.
+  Timeout = `timeout_sec`. Since the model cannot read files, its prompt
+  replaces the "Working directory" line with "You cannot read files or run
+  commands; answer from this log."
 - claude: `model` → `--model`, `effort` → `--effort`. `CLAUDECODE` is removed
   from the child env.
 - Every child runs with `cwd` = the tag's cwd and stdin = the prompt (except

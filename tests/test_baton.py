@@ -1,4 +1,5 @@
 import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -407,6 +409,268 @@ class OpenCodeAdapterTests(IsolatedTest):
         self.assert_no_temporary_files()
         self.assert_ok(self.send(target=None))
         self.assertEqual([path.name[:4] for path in self.entries()], ["0001", "0002", "0003", "0004"])
+
+
+class OpenAIAdapterTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.model = uuid.uuid4().hex
+        self.key = "FAKE-" + uuid.uuid4().hex
+        self.env["BATON_TEST_API_KEY"] = self.key
+        self.http_calls = []
+        self.received = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+        self.status = 200
+        self.respond("An API reply.\n")
+        owner = self
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def do_POST(self):
+                owner.http_calls.append({
+                    "path": self.path, "headers": self.headers,
+                    "body": json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                })
+                owner.received.set()
+                owner.release.wait(10)
+                try:
+                    self.send_response(owner.status)
+                    self.send_header("Content-Length", str(len(owner.response)))
+                    self.end_headers()
+                    self.wfile.write(owner.response)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02})
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.base_url = "http://127.0.0.1:{}/v1".format(self.server.server_port)
+        self.configure()
+
+    def stop_server(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def configure(self, timeout=5, **options):
+        seat = dict(adapter="openai", base_url=self.base_url, model=self.model)
+        seat.update(options)
+        self.write_config({"seats": {"api": seat}, "timeout_sec": timeout})
+
+    def respond(self, content):
+        self.response = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+
+    def assert_key_absent(self, *results):
+        for result in results:
+            self.assertNotIn(self.key, result.stdout + result.stderr)
+        for path in self.state.rglob("*"):
+            self.assertNotIn(self.key, str(path))
+            if path.is_file():
+                self.assertNotIn(self.key.encode("utf-8"), path.read_bytes())
+
+    def test_url_full_prompt_params_and_no_auth_without_key_env(self):
+        self.configure(base_url=self.base_url + "/", effort="high", params={
+            "temperature": 0.2, "max_tokens": 100, "model": uuid.uuid4().hex,
+            "messages": [], "stream": True, "reasoning_effort": "low",
+        })
+        body = "A question. 日本語\nWorking directory: keep this log line.\n"
+        result = self.send(body, target="api")
+        self.assert_ok(result)
+        call, = self.http_calls
+        self.assertEqual(call["path"], "/v1/chat/completions")
+        self.assertEqual(call["headers"]["Content-Type"], "application/json")
+        self.assertIsNone(call["headers"].get("Authorization"))
+        self.assertEqual(call["body"], {
+            "model": self.model, "stream": False, "reasoning_effort": "high",
+            "temperature": 0.2, "max_tokens": 100,
+            "messages": [{"role": "user", "content": (
+                "[baton #topic] request from claude\n"
+                "You are being consulted through baton by claude. A human reads and relays this\n"
+                "exchange; your reply goes verbatim to claude and the human.\n"
+                "You cannot read files or run commands; answer from this log.\n\n"
+                "Below is this tag's log, oldest first, verbatim. [number] sender → receiver.\n"
+                "Rules: do not use baton to contact anyone else. Do not change files. Read, "
+                "investigate, and reply with your opinion and evidence.\n"
+                "Reply to the last entry [1].\n\n"
+                "--- [1] claude → api ---\n" + body + "\n\n"
+            )}],
+        })
+        self.assertEqual(result.stdout, "== #topic reply from api [2] (session none) ==\nAn API reply.\n")
+        self.assert_key_absent(result)
+
+    def test_auth_from_environment_and_cli_model_effort_overrides(self):
+        self.configure(key_env="BATON_TEST_API_KEY", effort="high", params={"reasoning_effort": "medium"})
+        model = uuid.uuid4().hex
+        result = self.send(target="api", extra=("--model", model, "--effort", "low"))
+        self.assert_ok(result)
+        call, = self.http_calls
+        self.assertEqual(call["headers"]["Authorization"], "Bearer " + self.key)
+        self.assertEqual(call["body"]["model"], model)
+        self.assertEqual(call["body"]["reasoning_effort"], "low")
+        outputs = [self.cli("seats"), self.cli("list"), self.cli("log", "topic")]
+        for output in outputs:
+            self.assert_ok(output)
+        self.assertIn("BATON_TEST_API_KEY", outputs[0].stdout)
+        self.assert_key_absent(result, *outputs)
+
+    def test_missing_or_empty_key_names_only_the_variable(self):
+        self.configure(key_env="BATON_TEST_API_KEY")
+        for key in (None, ""):
+            with self.subTest(present=key is not None):
+                result = self.send(target="api", env={"BATON_TEST_API_KEY": key})
+                self.assert_failed(result, "BATON_TEST_API_KEY")
+                self.assertEqual(self.http_calls, [])
+                self.assert_clean_failure()
+                self.assert_key_absent(result)
+
+    def test_invalid_authorization_value_is_never_echoed(self):
+        self.configure(key_env="BATON_TEST_API_KEY")
+        for suffix in ("\r\nInjected: private", "\u2603"):
+            result = self.send(target="api", env={"BATON_TEST_API_KEY": self.key + suffix})
+            self.assert_failed(result, "invalid request")
+            self.assertNotIn("Injected", result.stderr)
+            self.assertEqual(self.http_calls, [])
+            self.assert_clean_failure()
+            self.assert_key_absent(result)
+
+    def test_content_string_and_parts_are_preserved_and_key_echo_is_redacted(self):
+        self.configure(key_env="BATON_TEST_API_KEY")
+        for content, expected in (
+            ("\n  A reply. 日本語\r\n", "\n  A reply. 日本語\r\n"),
+            ([{"type": "text", "text": "First\n"}, {"type": "image_url"},
+              {"text": "second."}, None, {"text": 42}], "First\nsecond."),
+            ("Echoed " + self.key, "Echoed [redacted]"),
+        ):
+            with self.subTest(content_type=type(content).__name__):
+                self.respond(content)
+                result = self.send(target="api")
+                self.assert_ok(result)
+                self.assertEqual(self.entries()[-1].read_bytes(), expected.encode("utf-8"))
+                self.assertTrue(result.stdout.endswith(expected + ("" if expected.endswith("\n") else "\n")))
+                self.assert_key_absent(result)
+
+    def test_empty_content_fails_in_shared_reply_check(self):
+        for content in ("", " \n\t", None, [], [{"type": "text", "text": ""}]):
+            with self.subTest(content=content):
+                self.respond(content)
+                result = self.send(target="api")
+                self.assert_failed(result, "empty reply")
+                self.assert_clean_failure()
+
+    def test_http_errors_report_status_and_redacted_truncated_message(self):
+        self.configure(key_env="BATON_TEST_API_KEY")
+        message = "Provider rejected " + self.key + ": " + "x" * 600 + " OMIT THIS"
+        self.response = json.dumps({"error": {"message": message}}).encode("utf-8")
+        for status in (400, 401, 429, 500, 503):
+            with self.subTest(status=status):
+                self.status = status
+                result = self.send(target="api")
+                self.assert_failed(result, "HTTP {}: ".format(status) + message.replace(self.key, "[redacted]")[:500])
+                self.assertNotIn("OMIT THIS", result.stderr)
+                self.assertNotIn("Authorization", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assert_clean_failure()
+                self.assert_key_absent(result)
+
+    def test_non_json_and_malformed_responses_fail_without_echoing_body(self):
+        for status, response, message in (
+            (200, self.key.encode("utf-8"), "not valid JSON"),
+            (200, b"\xff", "not valid JSON"),
+            (200, b'{"choices": []}', "no message content"),
+            (200, b'null', "no message content"),
+            (200, b'{"choices": [{"message": {"content": 42}}]}', "invalid message content"),
+            (502, self.key.encode("utf-8"), "HTTP 502"),
+            (500, b'{"error": null}', "HTTP 500"),
+        ):
+            with self.subTest(status=status, message=message):
+                self.status, self.response = status, response
+                result = self.send(target="api")
+                self.assert_failed(result, message)
+                self.assert_clean_failure()
+                self.assert_key_absent(result)
+
+    def test_timeout_cleans_pending_and_lock(self):
+        self.configure(timeout=0.15, key_env="BATON_TEST_API_KEY")
+        self.release.clear()
+        start = time.monotonic()
+        result = self.send(target="api")
+        self.assert_failed(result, "timed out after 0.15 seconds")
+        self.assertTrue(self.received.is_set())
+        self.assertLess(time.monotonic() - start, 5)
+        self.assert_clean_failure()
+        self.assert_key_absent(result)
+
+    def test_write_rejected_without_http_request(self):
+        result = self.send(target="api", extra=("--write",))
+        self.assert_failed(result, "--write is not supported")
+        self.assertEqual(self.http_calls, [])
+        self.assert_clean_failure()
+
+    def test_stateless_sends_whole_log_and_ignores_stale_session_and_seen(self):
+        self.assert_ok(self.send("First question.", target="api"))
+        session = self.state / "topic" / "sessions" / "api"
+        self.assertFalse(session.exists())
+        session.parent.mkdir(exist_ok=True)
+        session.write_text(self.session, encoding="utf-8")
+        (self.state / "topic" / "seen" / "api").write_text("invalid cursor", encoding="utf-8")
+        listing = self.cli("list")
+        self.assert_ok(listing)
+        self.assertNotIn(self.session, listing.stdout)
+        self.assertNotIn("    api  ", listing.stdout)
+        self.assert_ok(self.send("Second question.", target=None))
+        prompt = self.http_calls[1]["body"]["messages"][0]["content"]
+        self.assertTrue(prompt.startswith("[baton #topic] request from claude\n"))
+        self.assertIn("You cannot read files or run commands; answer from this log.", prompt)
+        self.assertIn("Reply to the last entry [3].", prompt)
+        self.assertIn(
+            "--- [1] claude → api ---\nFirst question.\n\n"
+            "--- [2] api → claude ---\nAn API reply.\n\n\n"
+            "--- [3] claude → api ---\nSecond question.\n\n", prompt,
+        )
+        self.assertFalse(session.exists())
+        self.assertEqual(self.value("seen/api"), "4")
+        self.assertEqual(self.value("read/claude"), "4")
+        self.assertEqual(self.value("last_to/claude"), "api")
+
+    def test_request_signals_remove_pending_and_release_lock(self):
+        self.configure(key_env="BATON_TEST_API_KEY")
+        self.release.clear()
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum):
+                self.received.clear()
+                process = subprocess.Popen(
+                    [sys.executable, str(BATON), "send", "--from", "claude", "--to", "api",
+                     "--tag", "topic", "--body", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cwd=str(self.work), env=self.environment(), start_new_session=True,
+                )
+                try:
+                    process.stdin.write(b"An interrupted question.\n")
+                    process.stdin.close()
+                    process.stdin = None
+                    self.assertTrue(self.received.wait(5))
+                    self.assertEqual(self.value(".lock/pid"), str(process.pid))
+                    self.assertEqual(len(self.entries()), 1)
+                    os.kill(process.pid, signum)
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 1, stderr.decode("utf-8"))
+                    self.assertIn(b"interrupted", stderr)
+                    self.assertNotIn(self.key.encode("utf-8"), stdout + stderr)
+                    self.assertEqual(stdout, b"")
+                    self.assert_clean_failure()
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate(timeout=5)
+        self.release.set()
+        result = self.send(target="api")
+        self.assert_ok(result)
+        self.assert_key_absent(result)
 
 
 class ConversationTests(IsolatedTest):
@@ -1147,14 +1411,44 @@ class ConfigAndCommandTests(IsolatedTest):
 
     def test_future_adapters_can_be_configured_but_not_called(self):
         self.write_config({"seats": {
-            name: {"adapter": name} for name in ("openai", "dsh")
+            "dsh": {"adapter": "dsh"},
         }})
         self.assert_ok(self.cli("seats"))
-        for name in ("openai", "dsh"):
-            with self.subTest(adapter=name):
-                self.assert_failed(self.send(target=name), "is not implemented yet")
+        self.assert_failed(self.send(target="dsh"), "is not implemented yet")
         self.assertFalse(self.state.exists())
-        self.assert_ok(self.send(sender="openai", target="codex"))
+        self.assert_ok(self.send(sender="dsh", target="codex"))
+
+    def test_openai_options_are_validated_when_loading_config(self):
+        seat = {"adapter": "openai", "base_url": "https://example.invalid/v1", "model": uuid.uuid4().hex}
+        cases = [(key, None, True) for key in ("base_url", "model")]
+        cases += [("base_url", value, False) for value in (
+            None, 1, [], "", "localhost:1234", "ftp://example.invalid", "http:///missing",
+            "http://", "https://[broken", "http://localhost:bad", "http://localhost:99999",
+            "http://localhost:0", "http://localhost/a\nb", "http://localhost/#fragment",
+            "http://localhost/?query", "http://fake:" + uuid.uuid4().hex + "@localhost/",
+        )]
+        cases += [(key, value, False) for key in ("model", "key_env") for value in (
+            None, 1, [], {}, "", "bad\x00value",
+        )]
+        cases += [("params", value, False) for value in (None, 1, "value", [], True)]
+        for key, value, missing in cases:
+            with self.subTest(key=key, missing=missing, value_type=type(value).__name__):
+                options = dict(seat)
+                if missing:
+                    del options[key]
+                else:
+                    options[key] = value
+                self.write_config({"seats": {"api": options}})
+                result = self.cli("seats")
+                self.assert_failed(result, "Seat 'api'")
+                if isinstance(value, str) and value:
+                    self.assertNotIn(value, result.stderr)
+        for base_url in ("https://example.invalid/v1/", "http://127.0.0.1:1234/v1"):
+            self.write_config({"seats": {"api": dict(
+                seat, base_url=base_url, key_env="BATON_TEST_API_KEY", params={"temperature": 0.2},
+            )}})
+            self.assert_ok(self.cli("seats"))
+        self.assertFalse(self.state.exists())
 
     def test_list_and_log_all_last_n_and_zero(self):
         self.assert_ok(self.cli("list"))
