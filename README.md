@@ -137,8 +137,8 @@ Use `--write` only when you want the target to edit files.
 
 Skills accept `/baton #tag [@seat ...] text` and display baton's output verbatim.
 `/baton #tag @a @b text` maps to `--to a,b`, preserving the target order.
-`baton view` is planned for a later stage. Reset forgets sessions and their
-seen cursors; the next call receives the full retained log.
+Reset forgets sessions and their seen cursors; the next call receives the full
+retained log.
 
 `--to a,b` runs both targets concurrently against the same log snapshot, ending
 with this round's request. Neither sees the other's reply until the next round.
@@ -149,6 +149,25 @@ successful replies are kept and failed seats' sessions and cursors stay unchange
 Exit status is 0 only when every target answers. If all fail, the request is removed.
 Ctrl-C, SIGTERM, and SIGHUP kill every child process group and discard the round
 while targets are running, including any replies already received.
+
+## View
+
+```sh
+baton view review --open
+baton view review --out review.html
+```
+
+View writes a self-contained HTML file and prints its absolute path. The default
+is `$BATON_HOME/<tag>/view.html`. Writes are atomic with mode `0600`, including
+when replacing an existing file. `--open` uses `open` on macOS or `xdg-open` on
+Linux; a missing or failing opener only prints a warning.
+
+The page includes working directory, entry count, seats and session ids, and
+generation time. Seat-colored cards preserve entry order; fan-out replies appear
+side by side on wide screens and stack on phones. Light and dark themes follow
+the system setting. Entry text stays literal and HTML-escaped, with fenced code
+in horizontally scrolling blocks. There are no scripts or external resources.
+View takes no lock and leaves all cursors unchanged, so it also works during a send.
 
 ## Storage and safety
 

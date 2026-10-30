@@ -36,6 +36,10 @@ The tag's working directory is fixed at its first successful send; later sends k
 Other commands:
 
 - `baton log TAG [N]`: read all entries or the last N.
+- `baton view TAG --open`: write and open a self-contained HTML view of the tag.
 - `baton list`: list tags, working directories, and sessions.
 - `baton reset TAG [SEAT...]`: forget sessions while retaining the log.
 - `baton seats`: inspect configured seats and options.
+
+After viewing, the HTML file at the printed path can be sent to the user's phone
+with `SendUserFile` if that tool is available.

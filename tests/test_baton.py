@@ -1,4 +1,6 @@
 import io
+import html
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -2010,6 +2012,239 @@ class ConfigAndCommandTests(IsolatedTest):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("Traceback", result.stderr)
         self.assert_ok(self.cli("--help"))
+
+
+class ViewHTML(HTMLParser):
+    def __init__(self, source):
+        super().__init__()
+        self.elements = []
+        self.stack = []
+        self.feed(source)
+
+    def handle_starttag(self, tag, attrs):
+        element = dict(tag=tag, attrs=dict(attrs), text="", ancestors=list(self.stack))
+        self.elements.append(element)
+        if tag != "meta":
+            self.stack.append(element)
+
+    def handle_endtag(self, tag):
+        assert self.stack[-1]["tag"] == tag
+        self.stack.pop()
+
+    def handle_data(self, data):
+        for element in self.stack:
+            element["text"] += data
+
+    def by_class(self, name):
+        return [element for element in self.elements
+                if name in element["attrs"].get("class", "").split()]
+
+
+class ViewTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.state / "topic"
+        self.output = self.directory / "view.html"
+        self.write_entries([
+            ("writer", "alpha", "A question.\n"),
+            ("alpha", "writer", "An answer.\n"),
+        ])
+        (self.directory / "cwd").write_text(str(self.work), encoding="utf-8")
+        sessions = self.directory / "sessions"
+        sessions.mkdir()
+        (sessions / "alpha").write_text(self.session, encoding="utf-8")
+
+    def write_entries(self, entries):
+        messages = self.directory / "msgs"
+        messages.mkdir(parents=True, exist_ok=True)
+        for path in messages.iterdir():
+            path.unlink()
+        for number, (sender, targets, text) in enumerate(entries, 1):
+            (messages / "{:04d}-{}-{}.md".format(number, sender, targets)).write_text(
+                text, encoding="utf-8"
+            )
+
+    def document(self):
+        self.assert_ok(self.cli("view", "topic"))
+        return ViewHTML(self.output.read_text(encoding="utf-8"))
+
+    def test_default_path_metadata_and_no_lock_or_cursor_changes(self):
+        lock = self.directory / ".lock"
+        lock.mkdir()
+        (lock / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        for folder in ("seen", "read", "last_to"):
+            (self.directory / folder).mkdir()
+            (self.directory / folder / "alpha").write_bytes(b"unchanged, not a number\n")
+        before = {path.relative_to(self.directory): path.read_bytes()
+                  for path in self.directory.rglob("*") if path.is_file()}
+        result = self.cli("view", "#topic")
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, str(self.output) + "\n")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+        after = {path.relative_to(self.directory): path.read_bytes()
+                 for path in self.directory.rglob("*") if path.is_file() and path != self.output}
+        self.assertEqual(before, after)
+        source = self.output.read_text(encoding="utf-8")
+        for value in ("#topic", str(self.work), "2 entries", self.session, "No session"):
+            self.assertIn(value, source)
+        self.assertRegex(source, r"Generated \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+        self.assertEqual(self.calls(), [])
+
+    def test_escaping_and_fenced_code_preserve_literal_text(self):
+        before = '<script>alert("x" & \'y\')</script>\n  **literal**\n'
+        fence = '```python\nprint("<tag>" & \'quote\')\n' + "x" * 1000 + '\n```'
+        after = '\nAfter & "quotes".\n```unfinished'
+        self.entries()[0].write_text(before + fence + after, encoding="utf-8")
+        metadata = '<img src="https://example.invalid/"> & \'quote\''
+        (self.directory / "cwd").write_text(metadata, encoding="utf-8")
+        (self.directory / "sessions" / "alpha").write_text(metadata, encoding="utf-8")
+        document = self.document()
+        source = self.output.read_text(encoding="utf-8")
+        for value in (before, fence, after, metadata):
+            self.assertIn(html.escape(value, quote=True), source)
+        code = [element for element in document.elements if element["tag"] == "pre"]
+        self.assertEqual([element["text"] for element in code], [fence])
+        text = document.by_class("text")
+        self.assertEqual([element["text"] for element in text[:2]], [before, after])
+        self.assertFalse(any(element["tag"] in ("script", "img", "strong")
+                             for element in document.elements))
+
+    def test_fan_out_replies_share_one_grid_and_single_exchanges_do_not(self):
+        self.write_entries([
+            ("writer", "alpha+beta", "Compare approaches."),
+            ("alpha", "writer", "First reply."),
+            ("beta", "writer", "Second reply."),
+            ("writer", "alpha", "A single question."),
+            ("alpha", "writer", "A single reply."),
+        ])
+        document = self.document()
+        grids = document.by_class("replies")
+        self.assertEqual(len(grids), 1)
+        self.assertIn("First reply.", grids[0]["text"])
+        self.assertIn("Second reply.", grids[0]["text"])
+        cards = document.by_class("entry")
+        self.assertEqual(len(cards), 5)
+        self.assertEqual([any(parent is grids[0] for parent in card["ancestors"])
+                          for card in cards], [False, True, True, False, False])
+        self.assertEqual([card["attrs"]["class"] for card in cards], [
+            "entry seat-0", "entry seat-1", "entry seat-2", "entry seat-0", "entry seat-1",
+        ])
+        self.assertEqual([node["text"] for node in document.by_class("number")],
+                         ["[1]", "[2]", "[3]", "[4]", "[5]"])
+        self.write_entries([("writer", "alpha", "Question."), ("alpha", "writer", "Reply.")])
+        self.assertEqual(self.document().by_class("replies"), [])
+
+    def test_fan_out_group_stops_at_unrelated_or_duplicate_replies(self):
+        for sender, targets in (("alpha", "writer"), ("other", "writer"), ("beta", "other")):
+            with self.subTest(sender=sender, targets=targets):
+                self.write_entries([
+                    ("writer", "alpha+beta", "Question."),
+                    ("alpha", "writer", "Only grouped reply."),
+                    (sender, targets, "Unrelated entry."),
+                    ("beta", "writer", "Later entry."),
+                ])
+                grids = self.document().by_class("replies")
+                self.assertEqual(len(grids), 1)
+                self.assertIn("Only grouped reply.", grids[0]["text"])
+                self.assertNotIn("Unrelated entry.", grids[0]["text"])
+                self.assertNotIn("Later entry.", grids[0]["text"])
+
+    def test_output_has_no_network_resources(self):
+        body = ('https://example.invalid/plain\nhttp://example.invalid/plain\n'
+                '<script src="https://example.invalid/script"></script>\n'
+                '<img src="http://example.invalid/image">')
+        self.entries()[0].write_text(body, encoding="utf-8")
+        document = self.document()
+        self.assertEqual(document.by_class("text")[0]["text"], body)
+        for element in document.elements:
+            self.assertNotIn(element["tag"], ("script", "link", "img", "iframe"))
+            for value in element["attrs"].values():
+                self.assertNotRegex(value or "", r"https?://")
+            if element["tag"] == "style":
+                self.assertNotRegex(element["text"], r"https?://|@import|url\(")
+
+    def test_out_resolves_relative_path_and_leaves_default_absent(self):
+        relative = Path("reports") / "a view.html"
+        result = self.cli("view", "topic", "--out", str(relative))
+        self.assert_ok(result)
+        output = self.work / relative
+        self.assertEqual(result.stdout, str(output) + "\n")
+        self.assertTrue(output.read_text(encoding="utf-8").startswith("<!doctype html>"))
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.output.exists())
+
+    def test_unknown_tag_does_not_create_files(self):
+        output = self.work / "missing" / "view.html"
+        self.assert_failed(self.cli("view", "missing", "--out", str(output)), "No log for #missing")
+        self.assertFalse((self.state / "missing").exists())
+        self.assertFalse(output.parent.exists())
+        self.assert_failed(self.cli("view", "../topic"), "Invalid tag")
+
+    def test_atomic_replacement_mode_and_failure_preserves_existing_output(self):
+        script = runpy.run_path(str(BATON))
+        replace = os.replace
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.output.write_text("Previous view", encoding="utf-8")
+                self.output.chmod(0o644)
+
+                def replace_view(source, destination):
+                    self.assertEqual(Path(destination), self.output)
+                    self.assertEqual(Path(source).parent, self.output.parent)
+                    self.assertEqual(Path(source).stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(self.output.read_text(encoding="utf-8"), "Previous view")
+                    self.assertIn("An answer.", Path(source).read_text(encoding="utf-8"))
+                    if fail:
+                        raise OSError("Fake replace failure")
+                    replace(source, destination)
+
+                with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                        mock.patch.object(script["os"], "replace", side_effect=replace_view) as swap, \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                        mock.patch.object(stdout, "close"), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    status = script["main"](["view", "topic"])
+                swap.assert_called_once()
+                self.assertEqual(status, 1 if fail else 0, stderr.getvalue())
+                if fail:
+                    self.assertIn("Fake replace failure", stderr.getvalue())
+                    self.assertEqual(self.output.read_text(encoding="utf-8"), "Previous view")
+                else:
+                    self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+                    self.assertIn("An answer.", self.output.read_text(encoding="utf-8"))
+                self.assertEqual(list(self.directory.glob(".view.html.*")), [])
+
+    def test_open_uses_platform_opener_and_failures_are_only_warnings(self):
+        script = runpy.run_path(str(BATON))
+        for platform, opener in (("darwin", "open"), ("linux", "xdg-open")):
+            for error in (None, FileNotFoundError("Missing opener"),
+                          subprocess.CalledProcessError(1, opener)):
+                with self.subTest(platform=platform, error=error):
+                    def open_view(argv, **kwargs):
+                        self.assertTrue(self.output.is_file())
+                        if error is not None:
+                            raise error
+
+                    with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                            mock.patch.object(script["sys"], "platform", platform), \
+                            mock.patch.object(script["subprocess"], "run", side_effect=open_view) as launch, \
+                            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        status = script["main"](["view", "topic", "--open"])
+                    self.assertEqual(status, 0, stderr.getvalue())
+                    self.assertEqual(stdout.getvalue(), str(self.output) + "\n")
+                    launch.assert_called_once_with([opener, str(self.output)], check=True,
+                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if error is None:
+                        self.assertEqual(stderr.getvalue(), "")
+                    else:
+                        self.assertIn("warning: could not open view", stderr.getvalue())
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.object(script["subprocess"], "run") as launch, \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(script["main"](["view", "topic"]), 0)
+        launch.assert_not_called()
 
 
 class InstallerTests(IsolatedTest):
