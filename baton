@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Pass requests between configured seats in persistent, plain-file conversations."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from typing import Dict, Iterator, List, Optional
+import uuid
+
+
+class BatonError(Exception):
+    pass
+
+
+class AdapterError(BatonError):
+    def __init__(self, message: str, stderr_tail: str = "") -> None:
+        super().__init__(message)
+        self.stderr_tail = stderr_tail
+
+
+@dataclass
+class Config:
+    seats: Dict[str, dict]
+    timeout_sec: float
+
+
+@dataclass
+class Request:
+    prompt: str
+    session_id: Optional[str]
+    cwd: Path
+    write: bool
+    model: Optional[str]
+    effort: Optional[str]
+    options: dict
+    timeout: float
+    stderr_path: Path
+
+
+@dataclass
+class Reply:
+    text: str
+    session_id: Optional[str]
+
+
+@dataclass
+class Entry:
+    number: int
+    sender: str
+    targets: List[str]
+    text: str
+
+    def filename(self) -> str:
+        return "{:04d}-{}-{}.md".format(
+            self.number, self.sender, "+".join(self.targets)
+        )
+
+    def formatted(self) -> str:
+        return "--- [{}] {} → {} ---\n{}\n\n".format(
+            self.number, self.sender, "+".join(self.targets), self.text
+        )
+
+
+TAG_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}\Z")
+SEAT_PATTERN = re.compile(r"[A-Za-z0-9_]+\Z")
+ENTRY_PATTERN = re.compile(
+    r"([0-9]{4,})-([A-Za-z0-9_]+-[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*)\.md\Z"
+)
+SECRET_PATTERNS = (
+    ("API token (sk-)", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
+    ("GitHub token", re.compile(r"\b(?:gh[posur]_|github_pat_)[A-Za-z0-9_]{20,}")),
+    ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("Slack token", re.compile(r"\bxox[abpr]-[A-Za-z0-9-]{10,}")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+    ("Google API key", re.compile(r"\bAIza[A-Za-z0-9_-]{20,}")),
+    ("private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: [A-Z0-9]+)*-----")),
+    (
+        "Authorization bearer token",
+        re.compile(r"\bAuthorization:\s*Bearer\s+[A-Za-z0-9._~+/-]{16,}=*", re.IGNORECASE),
+    ),
+    (
+        "URL credentials",
+        re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@[^\s/]+"),
+    ),
+)
+
+
+def validate_tag(value: str) -> str:
+    tag = value[1:] if value.startswith("#") else value
+    if not TAG_PATTERN.fullmatch(tag):
+        raise BatonError(
+            "Invalid tag: use 1-64 ASCII letters, digits, '.', '_' or '-', "
+            "and do not start with '.'."
+        )
+    return tag
+
+
+def validate_seat(value: str) -> str:
+    if not SEAT_PATTERN.fullmatch(value):
+        raise BatonError("Invalid seat name; use ASCII letters, digits or '_'.")
+    return value
+
+
+def parse_targets(value: str) -> List[str]:
+    targets = [item.strip() for item in value.split(",")]
+    if not all(targets):
+        raise BatonError("--to requires a comma-separated list of seat names.")
+    return [validate_seat(item) for item in targets]
+
+
+def read_text(path: Path) -> str:
+    return path.read_bytes().decode("utf-8")
+
+
+def read_value(path: Path, default: str = "") -> str:
+    try:
+        return read_text(path).strip()
+    except FileNotFoundError:
+        return default
+
+
+def read_number(path: Path) -> int:
+    value = read_value(path, "0")
+    if not value.isascii() or not value.isdigit():
+        raise BatonError("Invalid entry cursor: {}".format(path))
+    return int(value)
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(path.parent), prefix="." + path.name + ".", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+        os.replace(str(temporary), str(path))
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def tag_lock(directory: Path) -> Iterator[None]:
+    lock = directory / ".lock"
+    acquired = False
+    try:
+        try:
+            lock.mkdir(mode=0o700)
+        except FileExistsError:
+            pid = read_value(lock / "pid")
+            status = "unknown pid"
+            if pid.isascii() and pid.isdigit() and 0 < int(pid) <= 2147483647:
+                try:
+                    os.kill(int(pid), 0)
+                    status = "pid {} is alive".format(pid)
+                except ProcessLookupError:
+                    status = "pid {} is dead".format(pid)
+                except PermissionError:
+                    status = "pid {} is alive".format(pid)
+            raise BatonError(
+                "#{} is locked by another send or reset ({}). If it has stopped, remove {}."
+                .format(directory.name, status, lock)
+            ) from None
+        acquired = True
+        (lock / "pid").write_text(str(os.getpid()) + "\n", encoding="utf-8")
+        yield
+    finally:
+        if acquired:
+            (lock / "pid").unlink(missing_ok=True)
+            lock.rmdir()
+
+
+def load_config() -> Config:
+    if "BATON_CONFIG" in os.environ:
+        path = Path(os.environ["BATON_CONFIG"]).expanduser()
+    elif os.environ.get("XDG_CONFIG_HOME"):
+        path = Path(os.environ["XDG_CONFIG_HOME"]).expanduser() / "baton" / "config.json"
+    else:
+        path = Path.home() / ".config" / "baton" / "config.json"
+    try:
+        data = json.loads(read_text(path))
+    except FileNotFoundError:
+        data = {}
+    except (ValueError, UnicodeError):
+        raise BatonError("Invalid JSON config: {}".format(path)) from None
+    if not isinstance(data, dict) or not isinstance(data.get("seats", {}), dict):
+        raise BatonError("Config must be an object with a 'seats' object.")
+    seats = {"claude": {"adapter": "claude"}, "codex": {"adapter": "codex"}}
+    for name, options in data.get("seats", {}).items():
+        validate_seat(name)
+        if not isinstance(options, dict):
+            raise BatonError("Seat '{}' options must be an object.".format(name))
+        seats[name] = dict(seats.get(name, {}), **options)
+    for name, options in seats.items():
+        if not isinstance(options.get("adapter"), str) or not options["adapter"]:
+            raise BatonError("Seat '{}' requires an adapter.".format(name))
+        for key in ("model", "effort", "service_tier", "key_env"):
+            if key in options and (
+                not isinstance(options[key], str) or not options[key] or "\x00" in options[key]
+            ):
+                raise BatonError("Seat '{}' option '{}' must be a nonempty string.".format(name, key))
+        extra = options.get("extra_args", [])
+        if not isinstance(extra, list) or any(
+            not isinstance(item, str) or "\x00" in item for item in extra
+        ):
+            raise BatonError("Seat '{}' extra_args must be a list of strings.".format(name))
+        env = options.get("env", {})
+        if not isinstance(env, dict) or any(
+            not isinstance(key, str) or not key or "=" in key or "\x00" in key
+            or not isinstance(value, str) or "\x00" in value
+            for key, value in env.items()
+        ):
+            raise BatonError("Seat '{}' env must map environment names to strings.".format(name))
+    timeout = data.get("timeout_sec", 1800)
+    try:
+        valid_timeout = (
+            not isinstance(timeout, bool) and isinstance(timeout, (int, float))
+            and math.isfinite(timeout) and timeout > 0
+        )
+    except OverflowError:
+        valid_timeout = False
+    if not valid_timeout:
+        raise BatonError("timeout_sec must be a positive, finite number.")
+    return Config(seats, timeout)
+
+
+def secret_guard(content: str, force: bool) -> None:
+    if not force:
+        for label, pattern in SECRET_PATTERNS:
+            if pattern.search(content):
+                raise BatonError(
+                    "Secret guard matched {}. Remove the secret, or use --force to send it deliberately."
+                    .format(label)
+                )
+
+
+def stderr_tail(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            return "".join(deque(stream, maxlen=20))
+    except OSError:
+        return ""
+
+
+class Adapter:
+    name = ""
+    stateful = True
+
+    def run(self, req: Request) -> Reply:
+        raise NotImplementedError
+
+    def fail(self, req: Request, message: str) -> AdapterError:
+        return AdapterError(
+            "{}: {} (stderr: {})".format(self.name, message, req.stderr_path),
+            stderr_tail(req.stderr_path),
+        )
+
+    def execute(self, argv: List[str], req: Request) -> bytes:
+        env = dict(os.environ)
+        env.update(req.options.get("env", {}))
+        env.pop("CLAUDECODE", None)
+        env["BATON_ACTIVE"] = "1"
+        try:
+            with tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as input_file, \
+                    tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as output, \
+                    tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as errors:
+                input_file.write(req.prompt.encode("utf-8"))
+                input_file.flush()
+                input_file.seek(0)
+                process = None
+                try:
+                    process = subprocess.Popen(
+                        argv, stdin=input_file, stdout=output, stderr=errors,
+                        cwd=str(req.cwd), env=env, start_new_session=True,
+                    )
+                    process.wait(timeout=req.timeout)
+                finally:
+                    if process is not None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                        process.wait()
+                    errors.seek(0)
+                    atomic_write(req.stderr_path, errors.read())
+                if process.returncode != 0:
+                    raise self.fail(req, "exited with status {}".format(process.returncode))
+                output.seek(0)
+                return output.read()
+        except subprocess.TimeoutExpired:
+            raise self.fail(req, "timed out after {} seconds".format(req.timeout)) from None
+        except KeyboardInterrupt:
+            raise self.fail(req, "interrupted") from None
+        except OSError as error:
+            raise self.fail(req, "could not run: {}".format(error)) from None
+
+
+class CodexAdapter(Adapter):
+    name = "codex"
+
+    def run(self, req: Request) -> Reply:
+        with tempfile.TemporaryDirectory(prefix=".codex-", dir=str(req.stderr_path.parent)) as work:
+            output = Path(work) / "reply.txt"
+            argv = ["codex", "exec"]
+            if req.session_id:
+                argv += ["resume", req.session_id]
+            argv += ["--json", "--skip-git-repo-check", "-o", str(output)]
+            if req.model is not None:
+                argv += ["-m", req.model]
+            if req.effort is not None:
+                argv += ["-c", "model_reasoning_effort=" + json.dumps(req.effort)]
+            if "service_tier" in req.options:
+                argv += ["-c", "service_tier=" + json.dumps(req.options["service_tier"])]
+            sandbox = "workspace-write" if req.write else "read-only"
+            if req.session_id:
+                argv += ["-c", "sandbox_mode=" + json.dumps(sandbox)]
+            else:
+                argv += ["-s", sandbox, "-C", str(req.cwd)]
+            argv += req.options.get("extra_args", []) + ["-"]
+            events = self.execute(argv, req)
+            session_id = req.session_id
+            if session_id is None:
+                for line in events.splitlines():
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(event, dict) and isinstance(event.get("thread_id"), str):
+                        session_id = event["thread_id"]
+                        break
+            try:
+                text = read_text(output)
+            except (OSError, UnicodeError):
+                raise self.fail(req, "no UTF-8 reply file") from None
+            return Reply(text, session_id)
+
+
+class ClaudeAdapter(Adapter):
+    name = "claude"
+
+    def run(self, req: Request) -> Reply:
+        session_id = req.session_id or str(uuid.uuid4())
+        argv = ["claude", "-p", "--output-format", "text"]
+        argv += ["-r" if req.session_id else "--session-id", session_id]
+        if req.write:
+            argv += ["--permission-mode", "acceptEdits"]
+        else:
+            argv += ["--permission-mode", "dontAsk", "--disallowedTools", "Edit Write NotebookEdit"]
+        if req.model is not None:
+            argv += ["--model", req.model]
+        if req.effort is not None:
+            argv += ["--effort", req.effort]
+        argv += req.options.get("extra_args", [])
+        stdout = self.execute(argv, req)
+        try:
+            text = stdout.decode("utf-8")
+        except UnicodeError:
+            raise self.fail(req, "reply is not UTF-8") from None
+        return Reply(text, session_id)
+
+
+ADAPTERS = {"codex": CodexAdapter(), "claude": ClaudeAdapter()}
+
+
+def load_entries(directory: Path) -> List[Entry]:
+    entries = []
+    for path in (directory / "msgs").glob("*.md"):
+        match = ENTRY_PATTERN.fullmatch(path.name)
+        if not match:
+            continue
+        number, route = int(match[1]), match[2]
+        sender, targets = route.split("-", 1)
+        entries.append(Entry(number, sender, targets.split("+"), read_text(path)))
+    entries.sort(key=lambda entry: entry.number)
+    if len({entry.number for entry in entries}) != len(entries):
+        raise BatonError("Duplicate entry numbers in #{}.".format(directory.name))
+    return entries
+
+
+def make_prompt(
+    tag: str, sender: str, cwd: Path, entries: List[Entry],
+    continued: bool, seen: int, write: bool,
+) -> str:
+    if continued:
+        introduction = (
+            "baton, continued (#{}). New entries since last time, oldest first, verbatim.\n"
+        ).format(tag)
+    else:
+        introduction = (
+            "[baton #{}] request from {}\n"
+            "You are being consulted through baton by {}. A human reads and relays this\n"
+            "exchange; your reply goes verbatim to {} and the human.\n"
+            "Working directory: {}\n\n"
+            "Below is this tag's log, oldest first, verbatim. [number] sender → receiver.\n"
+        ).format(tag, sender, sender, sender, cwd)
+    rule = (
+        "You may change files this time. Before changing, say what you will change and how; "
+        "after, list the changed files."
+        if write else
+        "Do not change files. Read, investigate, and reply with your opinion and evidence."
+    )
+    return (
+        introduction + "Rules: do not use baton to contact anyone else. " + rule + "\n"
+        + "Reply to the last entry [{}].\n\n".format(entries[-1].number)
+        + "".join(entry.formatted() for entry in entries if entry.number > seen)
+    )
+
+
+def require_seat(name: str, config: Config) -> None:
+    if name not in config.seats:
+        raise BatonError(
+            "Unknown seat '{}'. Configured seats: {}".format(name, ", ".join(sorted(config.seats)))
+        )
+
+
+def send(args: argparse.Namespace, home: Path, config: Config) -> None:
+    if "BATON_ACTIVE" in os.environ:
+        raise BatonError("Recursion guard: baton send is disabled when BATON_ACTIVE is set.")
+    tag = validate_tag(args.tag)
+    sender = validate_seat(args.sender)
+    require_seat(sender, config)
+    directory = home / tag
+    targets = [target for group in args.targets for target in group] if args.targets else None
+    if targets is None:
+        previous = read_value(directory / "last_to" / sender)
+        if not previous:
+            raise BatonError(
+                "No previous --to for '{}' in #{}; specify --to. Configured seats: {}"
+                .format(sender, tag, ", ".join(sorted(config.seats)))
+            )
+        targets = parse_targets(previous)
+    if sender in targets:
+        raise BatonError("--to must not include the --from seat.")
+    if len(targets) > 1:
+        raise BatonError("fan-out not implemented yet; specify exactly one --to seat.")
+    target = targets[0]
+    require_seat(target, config)
+    options = config.seats[target]
+    if options["adapter"] not in ADAPTERS:
+        raise BatonError("Adapter '{}' is not implemented yet.".format(options["adapter"]))
+    adapter = ADAPTERS[options["adapter"]]
+    if args.body is None and args.note is None:
+        raise BatonError("At least one of --body - or --note TEXT is required.")
+    body = sys.stdin.buffer.read().decode("utf-8") if args.body == "-" else ""
+    content = body
+    if args.note is not None:
+        content += ("\n\n" if body else "") + "[note] " + args.note
+    if not content.strip():
+        raise BatonError("Outgoing content is empty; provide --body - or --note TEXT.")
+    secret_guard(content, args.force)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with tag_lock(directory):
+        saved_cwd = read_value(directory / "cwd")
+        cwd = Path(saved_cwd) if saved_cwd else Path(args.cwd or os.getcwd()).expanduser().resolve()
+        if not cwd.is_dir() or "\n" in str(cwd) or "\r" in str(cwd):
+            raise BatonError("Working directory does not exist or cannot be stored: {}".format(cwd))
+        if saved_cwd and args.cwd and Path(args.cwd).expanduser().resolve() != cwd:
+            print("baton: #{} keeps its original working directory: {}".format(tag, cwd), file=sys.stderr)
+        entries = load_entries(directory)
+        read = read_number(directory / "read" / sender)
+        unread = [entry for entry in entries if entry.number > read]
+        number = entries[-1].number + 1 if entries else 1
+        request = Entry(number, sender, targets, content)
+        entries.append(request)
+        session_id = read_value(directory / "sessions" / target) or None
+        continued = adapter.stateful and session_id is not None
+        seen = read_number(directory / "seen" / target) if continued else 0
+        prompt = make_prompt(tag, sender, cwd, entries, continued, seen, args.write)
+        pending = directory / "msgs" / request.filename()
+        response = None
+        failure = None
+        try:
+            atomic_write(pending, request.text.encode("utf-8"))
+            req = Request(
+                prompt=prompt, session_id=session_id if continued else None,
+                cwd=cwd, write=args.write,
+                model=args.model if args.model is not None else options.get("model"),
+                effort=args.effort if args.effort is not None else options.get("effort"),
+                options=options, timeout=config.timeout_sec,
+                stderr_path=directory / (".stderr.{}.log".format(target)),
+            )
+            reply = adapter.run(req)
+            if not reply.text.strip():
+                raise adapter.fail(req, "empty reply")
+            if adapter.stateful and (
+                not reply.session_id or not reply.session_id.strip()
+                or "\n" in reply.session_id or "\r" in reply.session_id
+            ):
+                raise adapter.fail(req, "missing or invalid session id")
+            response = Entry(number + 1, target, [sender], reply.text)
+            atomic_write(directory / "msgs" / response.filename(), response.text.encode("utf-8"))
+        except BaseException as error:
+            if response is None or not (directory / "msgs" / response.filename()).exists():
+                pending.unlink(missing_ok=True)
+                raise
+            failure = error
+        updates = []
+        if adapter.stateful:
+            updates.append((directory / "sessions" / target, reply.session_id + "\n"))
+        if not saved_cwd:
+            updates.append((directory / "cwd", str(cwd) + "\n"))
+        updates += [
+            (directory / "seen" / target, str(response.number) + "\n"),
+            (directory / "last_to" / sender, ",".join(targets) + "\n"),
+            (directory / "read" / sender, str(response.number) + "\n"),
+        ]
+        for path, value in updates:
+            try:
+                atomic_write(path, value.encode("utf-8"))
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        if unread:
+            sys.stdout.write("== #{} new since you last looked ==\n".format(tag))
+            for entry in unread:
+                sys.stdout.write(entry.formatted())
+        sys.stdout.write(
+            "== #{} reply from {} [{}] (session {}) ==\n".format(
+                tag, target, response.number, reply.session_id or "none"
+            )
+        )
+        sys.stdout.write(reply.text)
+        if not reply.text.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+        if failure is not None:
+            raise failure
+
+
+def log_tag(args: argparse.Namespace, home: Path) -> None:
+    tag = validate_tag(args.tag)
+    directory = home / tag
+    if not (directory / "msgs").is_dir():
+        raise BatonError("No log for #{}.".format(tag))
+    if args.count is not None and args.count < 0:
+        raise BatonError("Log count must be zero or greater.")
+    entries = load_entries(directory)
+    if args.count is not None:
+        entries = entries[-args.count:] if args.count else []
+    for entry in entries:
+        sys.stdout.write(entry.formatted())
+
+
+def list_tags(home: Path) -> None:
+    if not home.is_dir():
+        return
+    for directory in sorted(home.iterdir()):
+        if not TAG_PATTERN.fullmatch(directory.name) or not (directory / "msgs").is_dir():
+            continue
+        entries = load_entries(directory)
+        print("#{}  {} entries  {}".format(directory.name, len(entries), read_value(directory / "cwd")))
+        sessions = directory / "sessions"
+        if sessions.is_dir():
+            for path in sorted(sessions.iterdir()):
+                if path.is_file():
+                    print("    {}  {}".format(path.name, read_value(path)))
+
+
+def reset(args: argparse.Namespace, home: Path, config: Config) -> None:
+    tag = validate_tag(args.tag)
+    directory = home / tag
+    if not directory.is_dir():
+        raise BatonError("No log for #{}.".format(tag))
+    with tag_lock(directory):
+        names = set(config.seats)
+        for folder in ("sessions", "seen"):
+            names.update(path.name for path in (directory / folder).glob("*")
+                         if SEAT_PATTERN.fullmatch(path.name))
+        seats = args.seats or sorted(names)
+        for name in seats:
+            validate_seat(name)
+            if name not in names:
+                require_seat(name, config)
+        for seat in seats:
+            for folder in ("sessions", "seen"):
+                (directory / folder / seat).unlink(missing_ok=True)
+    print("#{}: {} will start fresh on the next send.".format(tag, ", ".join(seats)))
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise BatonError(message)
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = Parser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("send", help="send a request to another seat")
+    command.add_argument("--from", dest="sender", required=True, metavar="SEAT")
+    command.add_argument("--tag", required=True)
+    command.add_argument("--to", dest="targets", action="append", type=parse_targets, metavar="SEAT[,SEAT...]")
+    command.add_argument("--body", choices=["-"])
+    command.add_argument("--note")
+    command.add_argument("--write", action="store_true")
+    command.add_argument("--cwd")
+    command.add_argument("--model")
+    command.add_argument("--effort")
+    command.add_argument("--force", action="store_true")
+    command = commands.add_parser("log", help="print a tag's entries")
+    command.add_argument("tag")
+    command.add_argument("count", type=int, nargs="?")
+    commands.add_parser("list", help="list tags and sessions")
+    command = commands.add_parser("reset", help="forget sessions, retaining the log")
+    command.add_argument("tag")
+    command.add_argument("seats", nargs="*")
+    commands.add_parser("seats", help="list seats and their resolved config options")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        args = make_parser().parse_args(argv)
+        config = load_config()
+        home = Path(os.environ.get("BATON_HOME", "~/.baton")).expanduser().resolve()
+        if args.command == "send":
+            send(args, home, config)
+        elif args.command == "log":
+            log_tag(args, home)
+        elif args.command == "list":
+            list_tags(home)
+        elif args.command == "reset":
+            reset(args, home, config)
+        elif args.command == "seats":
+            for name, options in sorted(config.seats.items()):
+                options = dict(options)
+                if "env" in options:
+                    options["env"] = sorted(options["env"])
+                print("{}  {}".format(name, json.dumps(options, sort_keys=True, ensure_ascii=False)))
+        sys.stdout.flush()
+        return 0
+    except AdapterError as error:
+        if error.stderr_tail:
+            sys.stderr.write(error.stderr_tail)
+            if not error.stderr_tail.endswith("\n"):
+                sys.stderr.write("\n")
+        print("baton: {}".format(error), file=sys.stderr)
+    except OSError as error:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        message = "output pipe closed" if isinstance(error, BrokenPipeError) else str(error)
+        print("baton: {}".format(message), file=sys.stderr)
+    except (BatonError, UnicodeError) as error:
+        print("baton: {}".format(error), file=sys.stderr)
+    except KeyboardInterrupt:
+        print("baton: interrupted", file=sys.stderr)
+    return 1
+
+
+def handle_termination(signum, frame) -> None:
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) != signal.SIG_IGN:
+            signal.signal(signum, handle_termination)
+    sys.exit(main())

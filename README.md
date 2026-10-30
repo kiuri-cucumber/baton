@@ -1,0 +1,130 @@
+# baton
+
+Pass requests between AI coding agents in named, persistent conversations
+(tags). Each seat keeps its own agent session; everyone shares a plain-file
+log. Stage 1 supports the Claude Code and Codex CLIs, one target per send.
+Requires Python 3.9+ and the target CLI on `PATH`; no Python packages.
+Works on macOS and Linux.
+
+## Install
+
+```sh
+./install.sh
+# Ensure ~/.local/bin is on PATH.
+./install.sh --uninstall
+```
+
+The installer symlinks the executable into `${BATON_BIN_DIR:-$HOME/.local/bin}`
+and installs skills into existing `~/.claude` and `~/.codex` directories.
+Override those roots with `BATON_CLAUDE_DIR` and `BATON_CODEX_DIR`.
+It skips missing components and existing paths unless they are symlinks already
+pointing into this checkout. Other existing paths print `skipped (exists)`.
+Uninstall removes only links pointing into this checkout. Keep the checkout
+after installing.
+
+## Config
+
+Reads `$BATON_CONFIG`, otherwise `$XDG_CONFIG_HOME/baton/config.json`, otherwise
+`~/.config/baton/config.json`. A missing file uses the built-in `claude` and
+`codex` seats with the CLIs' own model and effort defaults. Seat options merge
+over built-in options by key. Example from [DESIGN.md](DESIGN.md):
+
+```json
+{
+  "seats": {
+    "claude":   {"adapter": "claude", "model": "opus"},
+    "codex":    {"adapter": "codex", "effort": "high"},
+    "deepseek": {"adapter": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
+    "ds_api":   {"adapter": "openai", "base_url": "https://api.deepseek.com/v1",
+                 "model": "deepseek-v4.1-flash", "key_env": "DEEPSEEK_API_KEY"},
+    "dsh":      {"adapter": "dsh", "patches": ["/path/to/go.patch.yml"]}
+  },
+  "timeout_sec": 1800
+}
+```
+
+OpenCode, HTTP API, and dsh adapters are planned; sending to them currently
+reports an error. Seats can also set `extra_args` (strings appended to CLI
+options), `env` (child environment overrides), and Codex `service_tier`.
+`--model` and `--effort` override seat options for one send. Never put secrets
+in config; `key_env` names an environment variable for future API adapters and
+is never expanded into stored options.
+Seat names allow ASCII letters, digits, and underscores (`[A-Za-z0-9_]+`).
+`baton seats` displays environment variable names, never their values.
+
+## Usage
+
+```sh
+baton send --from claude --to codex --tag review --body - <<'BODY'
+Please review the locking in this working directory.
+BODY
+baton send --from claude --tag '#review' --note 'What about interruption?'
+baton log review 4
+baton list
+baton reset review codex
+baton seats
+```
+
+At least one of `--body -` (stdin) and `--note TEXT` is required; notes append
+`[note] TEXT`. Without `--to`, baton uses this sender's last target in the tag;
+the first send requires an explicit target. Tags allow 1–64 ASCII letters,
+digits, dots, underscores, and hyphens, and cannot start with a dot.
+`--cwd DIR` chooses the first successful send's working directory; the tag keeps it.
+Use `--write` only when you want the target to edit files.
+
+Skills accept `/baton #tag [@seat ...] text` and display baton's output verbatim.
+Multiple targets and `baton view` are planned for later stages. Reset forgets
+sessions and their seen cursors; the next call receives the full retained log.
+
+## Storage and safety
+
+`BATON_HOME` defaults to `~/.baton`. Each tag contains:
+
+```text
+<tag>/cwd
+<tag>/msgs/0001-claude-codex.md
+<tag>/sessions/<seat>
+<tag>/seen/<seat>
+<tag>/read/<seat>
+<tag>/last_to/<seat>
+<tag>/.lock/pid
+<tag>/.stderr.<seat>.log
+```
+
+Messages are UTF-8, preserved verbatim. `seen` tracks what an agent session
+received; `read` tracks what the human at a seat saw. Every entry after that
+cursor appears before the reply, including headless replies under the human's
+own seat name; this send's request is excluded. Before commit, a failed send
+removes only its pending request, including on timeouts, Ctrl-C, SIGTERM, and
+SIGHUP. Reply and metadata writes commit before output; an output error exits 1
+and keeps the log and cursors. Failed first sends do not fix the tag's cwd.
+Child stderr stays in its log and only its last 20 lines appear on failure.
+The lock holds the sender process's pid, and a competing send or reset reports
+whether it is alive or dead. The lock is released on completion or handled
+failure. If a process is forcibly killed, check it has stopped before removing
+its lock.
+
+The secret guard scans only the new body and note before storing or sending
+them. It checks token prefixes (`sk-`, GitHub, GitLab, Slack, AWS, and Google),
+private key headers including PGP, long `Authorization: Bearer` values, and
+URLs containing a username and password. It names the matched pattern without
+printing its value. It does not scan resent history or generic assignments
+such as `num_tokens = count_tokens(messages)`.
+`--force` deliberately bypasses this heuristic. It cannot detect every secret;
+logs and stderr are plain files, so protect them like other local agent data.
+Read-only CLI permissions and instructions are the default; review any custom
+`extra_args` that could change those permissions. Children get `BATON_ACTIVE=1`
+to prevent relay loops, and `CLAUDECODE` is removed from their environment.
+
+Old `~/.relay` state is not migrated; start fresh.
+Licensed under [MIT](LICENSE).
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m py_compile baton
+bash -n install.sh
+```
+
+Tests use isolated temporary homes and fake CLIs, with no network access.

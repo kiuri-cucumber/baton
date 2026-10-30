@@ -1,0 +1,264 @@
+# baton — design
+
+baton passes a request from one AI coding agent to another inside a named,
+persistent conversation ("tag"), and keeps a shared plain-file log of every
+exchange. Any seat can start or continue a tag: Claude Code, Codex, OpenCode,
+an OpenAI-compatible API, DeepSeek Harness.
+
+This document is the source of truth for behavior. Code, tests and skills
+follow it; change it first when behavior changes.
+
+## Goals and constraints
+
+- **Portable, publishable.** No personal paths, names or model choices in code.
+  Everything user-specific lives in the user's config file.
+- **One file, stdlib only.** `baton` is a single Python script. Python 3.9+
+  (macOS system Python is 3.9), no third-party packages.
+- **Plain files.** State is human-readable files under `BATON_HOME`. No DB.
+- **English is canonical** for code, CLI messages, prompts sent to agents and
+  `README.md`. `README.ja.md` is a Japanese translation.
+- **License:** MIT.
+- macOS and Linux. Windows is out of scope for now (no promise, no block).
+
+## Words
+
+| word | meaning |
+|---|---|
+| tag | a named conversation, e.g. `#ui-check`. One directory. |
+| seat | a named participant defined in config (`claude`, `codex`, `deepseek`, …). A seat = adapter + options. Seat names match `[A-Za-z0-9_]+` (no `-`, `+`, `.`), so entry filenames parse with one split. |
+| adapter | the code that talks to one kind of agent (codex CLI, claude CLI, opencode CLI, OpenAI-compatible HTTP, dsh). |
+| session | the agent-side conversation id a seat keeps per tag (Codex thread id, Claude session uuid, …). |
+| from | the seat the human is sitting in when they run `baton send`. |
+| to | the seat(s) being asked. |
+
+## CLI
+
+```
+baton send --from SEAT --tag TAG [--to SEAT[,SEAT...]] [--body -] [--note TEXT]
+           [--write] [--cwd DIR] [--model M] [--effort E] [--force]
+baton log TAG [N]           print the last N entries (all if omitted)
+baton list                  list tags, entry counts, cwd, sessions per seat
+baton reset TAG [SEAT...]   forget sessions so the next send starts fresh
+baton seats                 list configured seats and their resolved options
+baton view TAG [--out FILE] write a self-contained HTML view of the tag (stage 7)
+```
+
+- `TAG` may be written with or without a leading `#`. Allowed: `[A-Za-z0-9._-]`,
+  not starting with `.`, max 64 chars. (Parent/child tags `a/b` are a later
+  round; keep tag validation in one function so it can be widened.)
+- `--to` omitted: the seat `from` last sent to in this tag. If none, error and
+  list the configured seats.
+- `--to` must not include `from`.
+- Exit status: 0 when every target answered, 1 otherwise.
+- `--body -` reads the body from stdin. `--note` appends `[note] TEXT`.
+  At least one of them is required.
+
+### Recursion guard
+
+baton sets `BATON_ACTIVE=1` in the environment of the agent it calls. `baton
+send` refuses to run when `BATON_ACTIVE` is set (an asked agent must not relay
+onward and start a loop).
+
+### Secret guard
+
+Only human-written content (the new body and note) is scanned, before
+anything is written or sent. Agent replies are not rescanned on resend.
+Patterns (prefix-shaped tokens only): `sk-…`, `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/
+`github_pat_`, `glpat-`, `xox[abpr]-`, `AKIA…`/`ASIA…`, `AIza…`,
+`-----BEGIN … PRIVATE KEY…-----` (incl. PGP), `Authorization: Bearer <long>`,
+and `scheme://user:pass@host` URLs. No generic `name = value` rule: it blocks
+ordinary code (`num_tokens = count_tokens(x)`) and trains users to `--force`.
+On a hit: print which pattern matched (never the value) and exit 1.
+`--force` skips the check.
+
+## Storage
+
+`BATON_HOME` (default `~/.baton`):
+
+```
+<tag>/
+  cwd                       working dir, fixed by the first send
+  msgs/0001-claude-codex.md one entry per file: NNNN-<from>-<to>.md
+  sessions/<seat>           agent session id (one line)
+  seen/<seat>               last entry number that seat's session has been given
+  read/<seat>               last entry number the human in that seat has been shown
+  last_to/<seat>            the seat(s) this seat last sent to (for --to default)
+  .lock/                    mkdir lock while a send is running
+```
+
+- Entry numbers are 4+ digits, zero padded, strictly increasing.
+- A fan-out request is one file whose `<to>` part joins targets with `+`:
+  `0005-claude-codex+deepseek.md`. Replies are separate entries.
+- Entries are written verbatim (UTF-8). No front matter in stage 1–2.
+- The reply entry is the commit point. Before it is written, any failure
+  (agent error, timeout, Ctrl-C, SIGTERM, SIGHUP) removes only the pending
+  request entry and writes nothing else. Once the reply entry exists, the
+  request is kept; baton then writes `sessions`, `cwd` (first send), `seen`,
+  `last_to` and `read` (read last), and any error from here on still keeps
+  the log, tries the remaining writes and the output, and exits 1.
+- SIGTERM/SIGHUP handlers are installed only when that signal is not already
+  ignored (respect `nohup`).
+- stdout/stderr are written as UTF-8 regardless of locale.
+- `cwd` is fixed by the first *successful* send.
+- The lock dir holds `pid`. If the lock exists, the error says whether that
+  process is still alive. The lock is always released.
+- Migrating `~/.relay`: not supported automatically; documented as "start
+  fresh".
+
+## Config
+
+Path: `$BATON_CONFIG`, else `$XDG_CONFIG_HOME/baton/config.json`, else
+`~/.config/baton/config.json`. Missing file = built-in defaults only.
+
+```json
+{
+  "seats": {
+    "claude":   {"adapter": "claude", "model": "opus"},
+    "codex":    {"adapter": "codex", "effort": "high"},
+    "deepseek": {"adapter": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
+    "ds_api":   {"adapter": "openai", "base_url": "https://api.deepseek.com/v1",
+                 "model": "deepseek-v4.1-flash", "key_env": "DEEPSEEK_API_KEY"},
+    "dsh":      {"adapter": "dsh", "patches": ["/path/to/go.patch.yml"]}
+  },
+  "timeout_sec": 1800
+}
+```
+
+Built-in defaults: seats `claude` (adapter claude) and `codex` (adapter
+codex), no model/effort — the CLI's own defaults apply. User seats are merged
+over the defaults key by key.
+
+`baton seats` prints `env` keys only, never values.
+
+Common seat options (all optional): `model`, `effort`, `extra_args` (list of
+strings appended to the CLI call), `env` (map added to the child env). Never
+store secrets in config: API adapters take `key_env`, the name of an env var.
+
+`--model` / `--effort` on the command line override the seat's values for that
+send.
+
+## Adapters
+
+```python
+class Adapter:
+    name: str
+    stateful: bool   # True: agent keeps its own session; False: baton resends history
+    def run(self, req: Request) -> Reply: ...
+
+Request: prompt, session_id (None = new), cwd, write, model, effort, seat options, timeout
+Reply:   text, session_id
+```
+
+Errors raise `AdapterError(message, stderr_tail)`. An empty reply is an error
+(checked in one place).
+
+Child processes: stdout and stderr go to temp files (never pipes), baton
+waits for the child's exit with the timeout, then kills the child's whole
+process group so detached helpers holding the output cannot hang baton. Every
+`killpg` tolerates `ProcessLookupError` and `PermissionError`. Temp files
+live in the tag dir and are removed in `finally`.
+Agent CLI stderr is captured to `<tag>/.stderr.<seat>.log` and shown only on
+failure (tail 20 lines).
+
+| adapter | new session | continue | session id | read-only | write |
+|---|---|---|---|---|---|
+| codex | `codex exec --json --skip-git-repo-check -o FILE -s read-only -C CWD -` | `codex exec resume SID … -c sandbox_mode="…" -` | first `thread_id` in JSONL | `read-only` | `workspace-write` |
+| claude | `claude -p --output-format text --session-id UUID` | `claude -p … -r UUID` | uuid4 made by baton | `--permission-mode dontAsk --disallowedTools "Edit Write NotebookEdit"` | `--permission-mode acceptEdits` |
+| opencode (stage 3) | `opencode run --format json [--model M] MSG` | `… --session SID` | from JSON events | agent/permission config, see stage 3 | |
+| openai (stage 4) | POST `{base_url}/chat/completions` via urllib | stateless: full log resent | none | text only, never edits | not supported (error) |
+| dsh (stage 5) | headless `dsh --profile … --patch …`, JSON-RPC over stdio | session id | baton-made | TBD in stage 5 | |
+
+- codex: `model` → `-m`, `effort` → `-c model_reasoning_effort="E"`, seat
+  option `service_tier` → `-c service_tier="…"`.
+- claude: `model` → `--model`, `effort` → `--effort`. `CLAUDECODE` is removed
+  from the child env.
+- Every child runs with `cwd` = the tag's cwd and stdin = the prompt (except
+  where the CLI takes the message as an argument).
+
+## Prompt
+
+New session:
+
+```
+[baton #TAG] request from FROM
+You are being consulted through baton by FROM. A human reads and relays this
+exchange; your reply goes verbatim to FROM and the human.
+Working directory: CWD
+
+Below is this tag's log, oldest first, verbatim. [number] sender → receiver.
+Rules: do not use baton to contact anyone else. <RULE>
+Reply to the last entry [N].
+
+--- [1] claude → codex ---
+...
+```
+
+Continuation: first line `baton, continued (#TAG). New entries since last
+time, oldest first, verbatim.`, then the same Rules / Reply lines and only the
+entries after `seen/<to>`.
+
+`<RULE>` read-only: "Do not change files. Read, investigate, and reply with
+your opinion and evidence." write: "You may change files this time. Before
+changing, say what you will change and how; after, list the changed files."
+
+The first line becomes the thread title in Codex's UI; keep it short.
+
+Stateless adapters receive the new-session form every time (full log).
+
+## Output of `baton send`
+
+1. Print every entry after `read/<from>` except the request created by this
+   send (this includes replies a headless agent gave under this seat's name)
+   under `== #TAG new since you last looked ==`.
+2. For each target, in `--to` order:
+   `== #TAG reply from SEAT [N] (session SID) ==` then the reply verbatim.
+3. Update `seen/<to>` and `read/<from>`.
+
+## Fan-out (stage 6)
+
+`--to a,b` sends one request entry, runs all targets concurrently (threads),
+and writes replies in `--to` order once all finish. Each target sees the log
+only up to the request entry — never another target's reply from the same
+round. Later rounds see everything. A target that fails is reported; the
+others' replies are still recorded; exit status 1.
+
+## View (stage 7)
+
+`baton view TAG` writes one self-contained HTML file (inline CSS, no JS
+dependencies, no network) to `--out` or `<BATON_HOME>/<tag>/view.html`, and
+prints its path. Entries as cards, colored per seat, fan-out replies side by
+side, readable on a phone.
+
+## Install
+
+`install.sh`:
+- symlinks `baton` into `${BATON_BIN_DIR:-~/.local/bin}`,
+- symlinks `skills/claude` → `~/.claude/skills/baton` if `~/.claude` exists,
+- symlinks `skills/codex` → `~/.codex/skills/baton` if `~/.codex` exists,
+- (stage 3) installs an OpenCode command if `~/.config/opencode` exists,
+- skips anything missing, never overwrites anything it did not create: an
+  existing path is replaced only if it is a symlink already pointing into
+  this repo; otherwise it prints "skipped (exists)". Prints what it did.
+`install.sh --uninstall` removes only its own symlinks.
+
+## Tests
+
+`python3 -m unittest discover -s tests` with no network and no real agent
+CLIs. `tests/fakes/` holds fake `codex`, `claude`, `opencode` executables put
+first on `PATH`; they record argv/stdin/cwd/env to a file and print a canned
+reply (and session id) so tests can assert exact calls. Each test uses a temp
+`BATON_HOME` and `BATON_CONFIG`.
+
+## Stages
+
+1. Repo scaffold + Python port with claude/codex adapters, same behavior as
+   relay (plus config, seats, secret guard). Tests.
+2. (merged into 1) adapter interface.
+3. OpenCode adapter + OpenCode command install.
+4. OpenAI-compatible HTTP adapter.
+5. DeepSeek Harness adapter.
+6. Fan-out.
+7. `baton view`.
+8. Remove the old relay skill.
+
+Later: parent/child tags.

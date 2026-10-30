@@ -1,0 +1,1213 @@
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BATON = ROOT / "baton"
+INSTALL = ROOT / "install.sh"
+FAKES = ROOT / "tests" / "fakes"
+
+
+class IsolatedTest(unittest.TestCase):
+    def setUp(self):
+        scratch = ROOT / "tmp"
+        scratch.mkdir(exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="test-", dir=str(scratch))
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.state = self.root / "state"
+        self.config = self.root / "config.json"
+        self.record = self.root / "calls.jsonl"
+        self.work = self.root / "working directory"
+        self.work.mkdir()
+        self.session = str(uuid.uuid4())
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("BATON_") and key not in ("CLAUDECODE", "XDG_CONFIG_HOME")
+        }
+        self.env.update({
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / "config"),
+            "BATON_HOME": str(self.state),
+            "BATON_CONFIG": str(self.config),
+            "BATON_FAKE_RECORD": str(self.record),
+            "BATON_FAKE_SESSION": self.session,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PATH": os.pathsep.join((str(FAKES), str(Path(sys.executable).parent), os.defpath)),
+        })
+
+    def environment(self, overrides=None):
+        env = dict(self.env)
+        for key, value in (overrides or {}).items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(value)
+        return env
+
+    def run_command(self, argv, body=None, env=None, cwd=None):
+        result = subprocess.run(
+            [str(item) for item in argv],
+            input=body.encode("utf-8") if body is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(cwd or self.work), env=self.environment(env), timeout=15,
+        )
+        result.stdout = result.stdout.decode("utf-8")
+        result.stderr = result.stderr.decode("utf-8")
+        return result
+
+    def cli(self, *args, **kwargs):
+        return self.run_command([sys.executable, BATON] + list(args), **kwargs)
+
+    def send(self, body="A question.\n", sender="claude", target="codex", tag="topic", extra=(), **kwargs):
+        args = ["send", "--from", sender, "--tag", tag, "--body", "-"]
+        if target is not None:
+            args += ["--to", target]
+        return self.cli(*(args + list(extra)), body=body, **kwargs)
+
+    def write_config(self, data, path=None):
+        path = path or self.config
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def calls(self):
+        if not self.record.exists():
+            return []
+        return [json.loads(line) for line in self.record.read_text(encoding="utf-8").splitlines()]
+
+    def entries(self, tag="topic"):
+        return sorted((self.state / tag / "msgs").glob("*.md"))
+
+    def value(self, relative, tag="topic"):
+        return (self.state / tag / relative).read_text(encoding="utf-8").strip()
+
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def assert_failed(self, result, message):
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def assert_clean_failure(self, tag="topic"):
+        self.assertEqual(self.entries(tag), [])
+        self.assertFalse((self.state / tag / ".lock").exists())
+        self.assertFalse((self.state / tag / "cwd").exists())
+        self.assert_no_temporary_files(tag)
+        for folder in ("sessions", "seen", "read", "last_to"):
+            self.assertEqual(list((self.state / tag / folder).glob("*")), [])
+
+    def assert_no_temporary_files(self, tag="topic"):
+        for pattern in (".io-*", ".codex-*"):
+            self.assertEqual(list((self.state / tag).glob(pattern)), [])
+
+    def codex_argv(self, call, session=None, write=False, options=(), extra=()):
+        output = call["argv"][call["argv"].index("-o") + 1]
+        self.assertEqual(Path(output).parent.parent, self.state / "topic")
+        self.assertFalse(Path(output).exists())
+        argv = ["exec"] + (["resume", session] if session else [])
+        argv += ["--json", "--skip-git-repo-check", "-o", output] + list(options)
+        sandbox = "workspace-write" if write else "read-only"
+        if session:
+            argv += ["-c", "sandbox_mode=" + json.dumps(sandbox)]
+        else:
+            argv += ["-s", sandbox, "-C", str(self.work)]
+        return argv + list(extra) + ["-"]
+
+
+class AdapterTests(IsolatedTest):
+    def test_codex_new_read_only_then_resume_write_exact_argv(self):
+        self.assert_ok(self.send())
+        self.assert_ok(self.send("A follow-up.", extra=("--write",)))
+        first, second = self.calls()
+        self.assertEqual(first["agent"], "codex")
+        self.assertEqual(first["argv"], self.codex_argv(first))
+        self.assertEqual(second["argv"], self.codex_argv(second, session=self.session, write=True))
+        self.assertEqual(self.value("sessions/codex"), self.session)
+        self.assertIn("You may change files this time.", second["stdin"])
+        self.assertEqual(first["cwd"], str(self.work))
+
+    def test_codex_new_write_then_resume_read_only_exact_argv(self):
+        self.assert_ok(self.send(extra=("--write",)))
+        self.assert_ok(self.send())
+        first, second = self.calls()
+        self.assertEqual(first["argv"], self.codex_argv(first, write=True))
+        self.assertEqual(second["argv"], self.codex_argv(second, session=self.session))
+
+    def test_codex_config_options_and_cli_overrides(self):
+        configured_model, override_model = uuid.uuid4().hex, uuid.uuid4().hex
+        self.write_config({"seats": {"codex": {
+            "model": configured_model, "effort": "high", "service_tier": "flex",
+            "extra_args": ["--color", "never"], "env": {"BATON_TEST_ENV": "seat value"},
+        }}})
+        self.assert_ok(self.send())
+        self.assert_ok(self.send(extra=("--model", override_model, "--effort", "low", "--write")))
+        first, second = self.calls()
+        for call, model, effort, session, write in (
+            (first, configured_model, "high", None, False),
+            (second, override_model, "low", self.session, True),
+        ):
+            self.assertEqual(call["argv"], self.codex_argv(
+                call, session=session, write=write,
+                options=("-m", model, "-c", 'model_reasoning_effort="' + effort + '"',
+                         "-c", 'service_tier="flex"'), extra=("--color", "never"),
+            ))
+            self.assertEqual(call["env"]["BATON_TEST_ENV"], "seat value")
+
+    def test_claude_new_read_only_then_resume_write_exact_argv(self):
+        self.assert_ok(self.send(sender="codex", target="claude"))
+        session = self.value("sessions/claude")
+        self.assertEqual(str(uuid.UUID(session)), session)
+        self.assert_ok(self.send(sender="codex", target="claude", extra=("--write",)))
+        first, second = self.calls()
+        self.assertEqual(first["argv"], [
+            "-p", "--output-format", "text", "--session-id", session,
+            "--permission-mode", "dontAsk", "--disallowedTools", "Edit Write NotebookEdit",
+        ])
+        self.assertEqual(second["argv"], [
+            "-p", "--output-format", "text", "-r", session, "--permission-mode", "acceptEdits",
+        ])
+        self.assertEqual(first["cwd"], str(self.work))
+        self.assertEqual(self.value("sessions/claude"), session)
+
+    def test_claude_new_write_and_resume_read_only_with_model_effort(self):
+        configured_model, override_model = uuid.uuid4().hex, uuid.uuid4().hex
+        self.write_config({"seats": {"claude": {
+            "model": configured_model, "effort": "high", "extra_args": ["--verbose"],
+        }}})
+        self.assert_ok(self.send(sender="codex", target="claude", extra=("--write",)))
+        session = self.value("sessions/claude")
+        self.assert_ok(self.send(
+            sender="codex", target="claude", extra=("--model", override_model, "--effort", "low"),
+        ))
+        first, second = self.calls()
+        self.assertEqual(first["argv"], [
+            "-p", "--output-format", "text", "--session-id", session,
+            "--permission-mode", "acceptEdits", "--model", configured_model,
+            "--effort", "high", "--verbose",
+        ])
+        self.assertEqual(second["argv"], [
+            "-p", "--output-format", "text", "-r", session,
+            "--permission-mode", "dontAsk", "--disallowedTools", "Edit Write NotebookEdit",
+            "--model", override_model, "--effort", "low", "--verbose",
+        ])
+
+    def test_child_environment_is_guarded_after_seat_env_overrides(self):
+        self.write_config({"seats": {
+            name: {"env": {
+                "CLAUDECODE": "nested", "BATON_ACTIVE": "", "BATON_TEST_ENV": "configured",
+            }} for name in ("claude", "codex")
+        }})
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(target=target):
+                self.assert_ok(self.send(sender=sender, target=target, env={"CLAUDECODE": "parent"}))
+                self.assertEqual(self.calls()[-1]["env"], {
+                    "BATON_ACTIVE": "1", "CLAUDECODE": None, "BATON_TEST_ENV": "configured",
+                })
+
+    def test_custom_seat_routes_through_its_adapter_and_keeps_own_session(self):
+        self.write_config({"seats": {"Reviewer_2": {"adapter": "codex"}}})
+        self.assert_ok(self.send(target="Reviewer_2"))
+        self.assert_ok(self.send(target=None))
+        self.assertEqual([call["agent"] for call in self.calls()], ["codex", "codex"])
+        self.assertIn("resume", self.calls()[1]["argv"])
+        self.assertEqual(self.value("sessions/Reviewer_2"), self.session)
+        self.assertFalse((self.state / "topic" / "sessions" / "codex").exists())
+        result = self.cli("log", "topic")
+        self.assert_ok(result)
+        self.assertIn("claude → Reviewer_2", result.stdout)
+        self.assertIn("Reviewer_2 → claude", result.stdout)
+
+    def test_hyphen_plus_and_dot_seat_names_are_rejected_in_config_and_cli(self):
+        self.assert_ok(self.send())
+        for name in ("reviewer-seat", "reviewer+seat", "reviewer.seat"):
+            with self.subTest(name=name):
+                self.write_config({"seats": {name: {"adapter": "codex"}}})
+                self.assert_failed(self.cli("seats"), "Invalid seat name")
+                self.write_config({})
+                self.assert_failed(self.send(sender=name), "Invalid seat name")
+                self.assert_failed(self.send(target=name), "Invalid seat name")
+                self.assert_failed(self.cli("reset", "topic", name), "Invalid seat name")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_logs_survive_removing_custom_seats_from_config_and_resetting(self):
+        self.write_config({"seats": {
+            name: {"adapter": "codex"} for name in ("first_reviewer", "second_reviewer")
+        }})
+        self.assert_ok(self.send(target="first_reviewer"))
+        self.assert_ok(self.send(target="second_reviewer"))
+        self.write_config({})
+        self.assert_ok(self.cli("reset", "topic"))
+        result = self.cli("log", "topic")
+        self.assert_ok(result)
+        self.assertIn("first_reviewer → claude", result.stdout)
+        self.assertIn("second_reviewer → claude", result.stdout)
+        self.assert_ok(self.cli("list"))
+        self.assertEqual(list((self.state / "topic" / "sessions").iterdir()), [])
+        self.assertEqual(list((self.state / "topic" / "seen").iterdir()), [])
+
+
+class ConversationTests(IsolatedTest):
+    def test_new_session_prompt_exact_text(self):
+        body = "Please inspect the lock.\n"
+        result = self.send(body)
+        self.assert_ok(result)
+        self.assertEqual(self.calls()[0]["stdin"], (
+            "[baton #topic] request from claude\n"
+            "You are being consulted through baton by claude. A human reads and relays this\n"
+            "exchange; your reply goes verbatim to claude and the human.\n"
+            "Working directory: {}\n\n"
+            "Below is this tag's log, oldest first, verbatim. [number] sender → receiver.\n"
+            "Rules: do not use baton to contact anyone else. Do not change files. Read, "
+            "investigate, and reply with your opinion and evidence.\n"
+            "Reply to the last entry [1].\n\n"
+            "--- [1] claude → codex ---\n{}\n\n"
+        ).format(self.work, body))
+        self.assertEqual(result.stdout, (
+            "== #topic reply from codex [2] (session {}) ==\nA canned reply.\n"
+        ).format(self.session))
+
+    def test_continuation_only_sends_entries_after_seen(self):
+        self.assert_ok(self.send("Original question."))
+        self.assert_ok(self.send("Follow-up question."))
+        prompt = self.calls()[1]["stdin"]
+        self.assertTrue(prompt.startswith(
+            "baton, continued (#topic). New entries since last time, oldest first, verbatim.\n"
+        ))
+        self.assertIn("Reply to the last entry [3].", prompt)
+        self.assertIn("--- [3] claude → codex ---\nFollow-up question.\n\n", prompt)
+        self.assertNotIn("Original question.", prompt)
+        self.assertNotIn("A canned reply.", prompt)
+        self.assertEqual(self.value("seen/codex"), "4")
+        self.assertEqual(self.value("read/claude"), "4")
+        self.assertFalse((self.state / "topic" / "read" / "codex").exists())
+
+    def test_seen_read_and_new_since_last_looked_in_both_directions(self):
+        self.assert_ok(self.send("First question.", env={"BATON_FAKE_REPLY": "First answer.\n"}))
+        second = self.send(
+            "Second question.", sender="codex", target="claude",
+            env={"BATON_FAKE_REPLY": "Second answer.\n"},
+        )
+        self.assert_ok(second)
+        self.assertTrue(second.stdout.startswith("== #topic new since you last looked ==\n"))
+        unread_second = second.stdout.split("== #topic reply from claude", 1)[0]
+        self.assertIn("--- [1] claude → codex ---\nFirst question.", unread_second)
+        self.assertIn("--- [2] codex → claude ---\nFirst answer.", unread_second)
+        self.assertNotIn("--- [3]", unread_second)
+        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("seen/claude"), "4")
+        self.assertEqual(self.value("read/claude"), "2")
+        self.assertEqual(self.value("read/codex"), "4")
+        third = self.send("Third question.")
+        self.assert_ok(third)
+        unread_third = third.stdout.split("== #topic reply from codex", 1)[0]
+        self.assertIn("--- [3] codex → claude ---\nSecond question.", unread_third)
+        self.assertIn("--- [4] claude → codex ---\nSecond answer.", unread_third)
+        self.assertNotIn("--- [5]", unread_third)
+        prompt = self.calls()[2]["stdin"]
+        for number in (3, 4, 5):
+            self.assertIn("--- [{}]".format(number), prompt)
+        self.assertNotIn("--- [1]", prompt)
+        self.assertNotIn("--- [2]", prompt)
+        self.assertEqual(self.value("seen/codex"), "6")
+        self.assertEqual(self.value("read/claude"), "6")
+        fourth = self.send("Fourth question.")
+        self.assert_ok(fourth)
+        self.assertNotIn("new since you last looked", fourth.stdout)
+
+    def test_unread_includes_own_seats_headless_reply(self):
+        reply = "A reply from this seat while headless.\n"
+        self.assert_ok(self.send(sender="codex", target="claude", env={"BATON_FAKE_REPLY": reply}))
+        result = self.send()
+        self.assert_ok(result)
+        unread = result.stdout.split("== #topic reply from codex", 1)[0]
+        self.assertIn("--- [1] codex → claude", unread)
+        self.assertIn("--- [2] claude → codex ---\n" + reply, unread)
+        self.assertNotIn("--- [3]", unread)
+        self.assertNotIn("--- [4]", unread)
+        self.assertEqual(self.value("read/claude"), "4")
+
+    def test_body_note_and_reply_are_preserved_verbatim(self):
+        body = "\n  café 日本語\r\n'quotes' $(ignored) `ignored`\n\n"
+        note = "Keep this exact spacing.  "
+        reply = "\n  An answer.\r\n\n"
+        result = self.send(body, extra=("--note", note), env={"BATON_FAKE_REPLY": reply})
+        self.assert_ok(result)
+        expected = body + "\n\n[note] " + note
+        self.assertEqual(self.entries()[0].read_bytes(), expected.encode("utf-8"))
+        self.assertEqual(self.entries()[1].read_bytes(), reply.encode("utf-8"))
+        self.assertIn(expected, self.calls()[0]["stdin"])
+        self.assertTrue(result.stdout.endswith(reply))
+        self.assertIn(expected, self.cli("log", "topic").stdout)
+
+    def test_send_and_log_use_utf8_under_non_utf8_locale(self):
+        env = {
+            "LC_ALL": "en_US.ISO8859-1",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONIOENCODING": "iso8859-1",
+        }
+        body = "質問 → 確認。\n"
+        self.assert_ok(self.send(body, env=env))
+        result = self.send(sender="codex", target="claude", env=env)
+        self.assert_ok(result)
+        self.assertIn("--- [1] claude → codex ---\n" + body, result.stdout)
+        log = self.cli("log", "topic", env=env)
+        self.assert_ok(log)
+        self.assertIn("--- [1] claude → codex ---\n" + body, log.stdout)
+        self.assertIn("--- [4] claude → codex ---\nA canned reply.", log.stdout)
+        self.write_config({"seats": {"codex": {"adapter": "未対応"}}})
+        self.assert_failed(self.send(env=env), "Adapter '未対応' is not implemented yet.")
+
+    def test_note_only_and_required_content(self):
+        result = self.cli("send", "--from", "claude", "--to", "codex", "--tag", "topic", "--note", "A note.")
+        self.assert_ok(result)
+        self.assertEqual(self.entries()[0].read_bytes(), b"[note] A note.")
+        for extra, body, expected in (
+            ((), None, "At least one"),
+            (("--body", "-"), "", "content is empty"),
+            (("--body", "-"), " \n\t", "content is empty"),
+            (("--body", "a-file"), None, "invalid choice"),
+        ):
+            with self.subTest(extra=extra, body=body):
+                result = self.cli(
+                    "send", "--from", "claude", "--to", "codex", "--tag", "empty", *extra, body=body,
+                )
+                self.assert_failed(result, expected)
+                self.assertFalse((self.state / "empty").exists())
+
+    def test_default_target_is_last_to_per_sender_and_tag(self):
+        self.assert_ok(self.send())
+        self.assert_ok(self.send(target=None))
+        self.assertEqual(self.calls()[1]["agent"], "codex")
+        self.assertEqual(self.value("last_to/claude"), "codex")
+        self.assert_failed(self.send(sender="codex", target=None), "No previous --to")
+        self.assert_failed(self.send(target=None, tag="another"), "No previous --to")
+        self.assert_ok(self.send(sender="codex", target="claude"))
+        self.assert_ok(self.send(sender="codex", target=None))
+        self.assertEqual(self.calls()[-1]["agent"], "claude")
+        self.assertEqual(self.value("last_to/codex"), "claude")
+
+    def test_missing_default_target_lists_seats_without_creating_state(self):
+        self.write_config({"seats": {"reviewer": {"adapter": "codex"}}})
+        result = self.send(target=None)
+        self.assert_failed(result, "No previous --to")
+        for name in ("claude", "codex", "reviewer"):
+            self.assertIn(name, result.stderr)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_same_seat_and_fan_out_are_rejected(self):
+        self.write_config({"seats": {"reviewer": {"adapter": "codex"}}})
+        self.assert_failed(self.send(target="claude"), "--to must not include the --from seat")
+        self.assert_failed(self.send(target="codex,reviewer"), "fan-out not implemented yet")
+        self.assert_failed(self.send(target="codex", extra=("--to", "reviewer")), "fan-out not implemented yet")
+        self.assert_failed(self.send(target="codex,,reviewer"), "comma-separated list")
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.state.exists())
+
+    def test_unknown_sender_and_target(self):
+        self.assert_failed(self.send(sender="unknown"), "Unknown seat 'unknown'")
+        self.assert_failed(self.send(target="unknown"), "Unknown seat 'unknown'")
+        self.assertFalse(self.state.exists())
+
+    def test_tag_validation_in_every_command_and_leading_hash(self):
+        self.assert_ok(self.send(tag="#valid._-TAG"))
+        self.assertTrue((self.state / "valid._-TAG").is_dir())
+        self.assertFalse((self.state / "#valid._-TAG").exists())
+        self.assert_ok(self.cli("log", "#valid._-TAG"))
+        self.assert_ok(self.cli("reset", "#valid._-TAG", "codex"))
+        self.assert_ok(self.send(tag="a" * 64))
+        for tag in ("", "#", ".hidden", "..", "../escape", "a/b", "a b", "a\nb", "日本語", "##tag", "a" * 65):
+            with self.subTest(tag=tag):
+                self.assert_failed(self.send(tag=tag), "Invalid tag")
+                self.assert_failed(self.cli("log", tag), "Invalid tag")
+                self.assert_failed(self.cli("reset", tag), "Invalid tag")
+
+    def test_cwd_is_fixed_at_first_successful_send_even_with_later_override(self):
+        other = self.root / "another directory"
+        other.mkdir()
+        first = self.send(extra=("--cwd", str(self.work)), cwd=other)
+        self.assert_ok(first)
+        second = self.send(extra=("--cwd", str(other)), cwd=other)
+        self.assert_ok(second)
+        self.assertIn("keeps its original working directory", second.stderr)
+        self.assert_ok(self.send(cwd=other))
+        self.assertEqual([call["cwd"] for call in self.calls()], [str(self.work)] * 3)
+        self.assertEqual(self.value("cwd"), str(self.work))
+
+    def test_failed_first_send_does_not_fix_cwd(self):
+        other = self.root / "retry directory"
+        other.mkdir()
+        result = self.send(extra=("--cwd", str(self.work)), env={"BATON_FAKE_EXIT": "7"})
+        self.assert_failed(result, "exited with status 7")
+        self.assert_clean_failure()
+        self.assert_ok(self.send(cwd=other))
+        self.assertEqual(self.calls()[-1]["cwd"], str(other))
+        self.assertEqual(self.value("cwd"), str(other))
+        self.assertIn("Working directory: " + str(other), self.calls()[-1]["stdin"])
+
+    def test_invalid_cwd_releases_lock_without_pending_entry(self):
+        result = self.send(extra=("--cwd", str(self.root / "missing")))
+        self.assert_failed(result, "Working directory does not exist")
+        self.assert_clean_failure()
+        self.assertEqual(self.calls(), [])
+
+    def test_entry_numbers_keep_numeric_order_after_four_digits(self):
+        folder = self.state / "topic" / "msgs"
+        folder.mkdir(parents=True)
+        (folder / "9999-codex-claude.md").write_text("An older message.", encoding="utf-8")
+        result = self.send()
+        self.assert_ok(result)
+        self.assertTrue((folder / "10000-claude-codex.md").exists())
+        self.assertTrue((folder / "10001-codex-claude.md").exists())
+        result = self.cli("log", "topic")
+        self.assert_ok(result)
+        self.assertLess(result.stdout.index("--- [9999]"), result.stdout.index("--- [10000]"))
+        self.assertEqual(self.value("read/claude"), "10001")
+
+
+class GuardTests(IsolatedTest):
+    def test_recursion_guard_rejects_any_set_value(self):
+        for value in ("1", "0", ""):
+            with self.subTest(value=value):
+                self.assert_failed(self.send(env={"BATON_ACTIVE": value}), "Recursion guard")
+        self.assert_ok(self.cli("seats", env={"BATON_ACTIVE": "1"}))
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_secret_patterns_block_without_echoing_or_writing_values(self):
+        fake = "FAKE" * 12
+        fixtures = [
+            ("sk" + "-" + fake, "API token"),
+            ("github" + "_pat_" + fake, "GitHub token"),
+            ("gl" + "pat-" + fake, "GitLab token"),
+            ("AK" + "IA" + "FAKE" * 4, "AWS access key"),
+            ("AS" + "IA" + "FAKE" * 4, "AWS access key"),
+            ("AI" + "za" + fake, "Google API key"),
+            ("-----BEGIN " + "PRIVATE KEY-----", "private key"),
+            ("-----BEGIN " + "RSA PRIVATE KEY-----", "private key"),
+            ("-----BEGIN " + "PGP PRIVATE KEY BLOCK-----", "private key"),
+            ("Authorization: " + "Bearer " + fake, "Authorization bearer token"),
+            ("https://" + "fake_user:" + fake + "@example.invalid", "URL credentials"),
+        ]
+        fixtures += [("gh" + kind + "_" + fake, "GitHub token") for kind in "posur"]
+        fixtures += [("xox" + kind + "-" + fake, "Slack token") for kind in "abpr"]
+        for value, label in fixtures:
+            with self.subTest(label=label, prefix=value[:5]):
+                result = self.send(value)
+                self.assert_failed(result, "Secret guard matched " + label)
+                self.assertNotIn(value, result.stderr + result.stdout)
+                self.assertNotIn(fake, result.stderr + result.stdout)
+                self.assertFalse(self.state.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_secret_guard_scans_notes_as_well_as_body(self):
+        value = "FAKE" * 12
+        result = self.send("An ordinary question.", extra=("--note", "sk" + "-" + value))
+        self.assert_failed(result, "API token")
+        self.assertNotIn(value, result.stderr)
+        self.assertFalse(self.state.exists())
+
+    def test_secret_guard_allows_plain_prose_assignments_and_placeholders(self):
+        for body in (
+            "Please inspect token validation and secret handling.",
+            "password = short; key = tiny", "The documented prefixes are sk-, ghp_, and xoxb-.",
+            "Use $API_KEY from the environment.",
+            "num_tokens = count_tokens(messages)",
+            "api_key = " + "FAKE" * 12,
+            '"access_token": "' + "FAKE" * 12 + '"',
+            "Secret='" + "FAKE" * 12 + "'",
+            "PASSWORD = " + "FAKE" * 12,
+        ):
+            with self.subTest(body=body):
+                self.assert_ok(self.send(body))
+
+    def test_force_bypasses_guard_and_history_is_not_rescanned(self):
+        fake_secret = "sk" + "-" + "FAKE" * 12
+        self.assert_ok(self.send(fake_secret, extra=("--force",)))
+        self.assertEqual(self.entries()[0].read_bytes().decode("utf-8"), fake_secret)
+        self.assertIn(fake_secret, self.calls()[0]["stdin"])
+        self.assert_ok(self.send("A safe continuation."))
+        self.assert_ok(self.cli("reset", "topic", "codex"))
+        self.assert_ok(self.send("A safe new session."))
+        self.assertIn(fake_secret, self.calls()[-1]["stdin"])
+
+    def test_agent_replies_with_code_and_token_prefixes_can_be_resent_in_fresh_session(self):
+        reply = "num_tokens = count_tokens(messages)\n" + "gh" + "s_" + "FAKE" * 12
+        self.assert_ok(self.send(env={"BATON_FAKE_REPLY": reply}))
+        self.assert_ok(self.cli("reset", "topic", "codex"))
+        self.assert_ok(self.send("Continue from the log."))
+        self.assertTrue(self.calls()[-1]["stdin"].startswith("[baton #topic]"))
+        self.assertIn(reply, self.calls()[-1]["stdin"])
+
+    def test_key_env_is_not_expanded_printed_or_stored(self):
+        fake_key = "FAKE-" + uuid.uuid4().hex
+        self.write_config({"seats": {"codex": {"key_env": "BATON_TEST_API_KEY"}}})
+        env = {"BATON_TEST_API_KEY": fake_key}
+        result = self.cli("seats", env=env)
+        self.assert_ok(result)
+        self.assertIn("BATON_TEST_API_KEY", result.stdout)
+        self.assertNotIn(fake_key, result.stdout + result.stderr)
+        result = self.send(env=env)
+        self.assert_ok(result)
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(fake_key.encode("utf-8"), path.read_bytes())
+        self.assertNotIn(fake_key, self.config.read_text(encoding="utf-8"))
+
+
+class FailureTests(IsolatedTest):
+    def test_failure_removes_pending_entry_releases_lock_and_allows_retry(self):
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(target=target):
+                tag = target
+                result = self.send(sender=sender, target=target, tag=tag, env={"BATON_FAKE_EXIT": "7"})
+                self.assert_failed(result, "exited with status 7")
+                self.assert_clean_failure(tag)
+                self.assert_ok(self.send(sender=sender, target=target, tag=tag))
+                self.assertEqual([p.name[:4] for p in self.entries(tag)], ["0001", "0002"])
+
+    def test_failed_continuation_preserves_existing_state_and_numbering(self):
+        self.assert_ok(self.send())
+        before = {path.relative_to(self.state): path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        result = self.send("Failed question.", target=None, env={"BATON_FAKE_EXIT": "3"})
+        self.assert_failed(result, "exited with status 3")
+        after = {path.relative_to(self.state): path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+        self.assert_ok(self.send("Retry.", target=None))
+        self.assertEqual([p.name[:4] for p in self.entries()], ["0001", "0002", "0003", "0004"])
+
+    def test_stderr_is_retained_but_only_failure_tail_is_shown(self):
+        errors = "".join("diagnostic-{:02d}\n".format(number) for number in range(30))
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(target=target):
+                result = self.send(sender=sender, target=target, tag=target, env={"BATON_FAKE_STDERR": errors})
+                self.assert_ok(result)
+                self.assertEqual(result.stderr, "")
+                result = self.send(sender=sender, target=target, tag=target, env={
+                    "BATON_FAKE_STDERR": errors, "BATON_FAKE_EXIT": "4",
+                })
+                self.assert_failed(result, "exited with status 4")
+                self.assertTrue(result.stderr.startswith("".join(errors.splitlines(True)[-20:])))
+                self.assertNotIn("diagnostic-09", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual((self.state / target / (".stderr." + target + ".log")).read_text(), errors)
+
+    def test_empty_and_whitespace_replies_are_failures(self):
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            for reply in ("", " \n\t"):
+                with self.subTest(target=target, reply=reply):
+                    result = self.send(sender=sender, target=target, env={"BATON_FAKE_REPLY": reply})
+                    self.assert_failed(result, "empty reply")
+                    self.assert_clean_failure()
+
+    def test_codex_missing_session_or_reply_file_is_a_failure(self):
+        for variable, expected in (
+            ("BATON_FAKE_NO_SESSION", "missing or invalid session id"),
+            ("BATON_FAKE_NO_OUTPUT", "no UTF-8 reply file"),
+        ):
+            with self.subTest(variable=variable):
+                result = self.send(env={variable: "1", "BATON_FAKE_STDERR": "failure detail\n"})
+                self.assert_failed(result, expected)
+                self.assertIn("failure detail", result.stderr)
+                self.assert_clean_failure()
+                self.assertEqual(list((self.state / "topic").glob(".codex-*")), [])
+
+    def test_codex_invalid_session_ids_are_rejected(self):
+        for session in ("", "  ", "first\nsecond", "first\rsecond"):
+            with self.subTest(session=session):
+                result = self.send(env={"BATON_FAKE_SESSION": session})
+                self.assert_failed(result, "missing or invalid session id")
+                self.assert_clean_failure()
+
+    def test_missing_executable_cleans_up(self):
+        empty_path = self.root / "empty-bin"
+        empty_path.mkdir()
+        self.assert_failed(self.send(env={"PATH": str(empty_path)}), "could not run")
+        self.assert_clean_failure()
+
+    def test_timeout_comes_from_config_and_cleans_up_both_adapters(self):
+        self.write_config({"timeout_sec": 0.3})
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(target=target):
+                start = time.monotonic()
+                result = self.send(sender=sender, target=target, env={
+                    "BATON_FAKE_DELAY": "60", "BATON_FAKE_STDERR": "waiting diagnostic\n",
+                })
+                self.assert_failed(result, "timed out after 0.3 seconds")
+                self.assertIn("waiting diagnostic", result.stderr)
+                self.assertLess(time.monotonic() - start, 5)
+                self.assert_clean_failure()
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(self.calls()[-1]["pid"], 0)
+
+    def test_detached_grandchild_holding_output_does_not_delay_reply(self):
+        self.write_config({"timeout_sec": 6})
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(target=target):
+                count = len(self.calls())
+                start = time.monotonic()
+                try:
+                    result = self.send(sender=sender, target=target, env={"BATON_FAKE_HELPER": "detached"})
+                    self.assert_ok(result)
+                    self.assertLess(time.monotonic() - start, 3)
+                    self.assertIn("A canned reply.", result.stdout)
+                    self.assertEqual(len(self.entries()), (count + 1) * 2)
+                    os.kill(self.calls()[-1]["helper_pid"], 0)
+                    self.assert_no_temporary_files()
+                finally:
+                    for call in self.calls()[count:]:
+                        try:
+                            os.kill(call["helper_pid"], signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+
+    def test_killpg_missing_or_inaccessible_group_after_exit_is_ignored(self):
+        script = runpy.run_path(str(BATON))
+        directory = self.state / "topic"
+        directory.mkdir(parents=True)
+        req = script["Request"](
+            prompt="A question.", session_id=None, cwd=self.work, write=False,
+            model=None, effort=None, options={}, timeout=5,
+            stderr_path=directory / ".stderr.claude.log",
+        )
+        for error in (ProcessLookupError, PermissionError):
+            with self.subTest(error=error.__name__):
+                with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                        mock.patch.object(script["os"], "killpg", side_effect=error) as killpg:
+                    reply = script["ClaudeAdapter"]().run(req)
+                self.assertEqual(reply.text, "A canned reply.\n")
+                killpg.assert_called_once_with(self.calls()[-1]["pid"], signal.SIGKILL)
+                self.assert_no_temporary_files()
+
+    def test_ctrl_c_cleans_pending_lock_and_child_for_both_adapters(self):
+        self.check_signal_cleanup(signal.SIGINT)
+
+    def test_sigterm_cleans_pending_lock_and_child_for_both_adapters(self):
+        self.check_signal_cleanup(signal.SIGTERM)
+
+    def test_sighup_cleans_pending_lock_and_child_for_both_adapters(self):
+        self.check_signal_cleanup(signal.SIGHUP)
+
+    def test_inherited_ignored_termination_signals_stay_ignored(self):
+        launcher = (
+            "import os, signal, sys\n"
+            "signal.signal(int(sys.argv[1]), signal.SIG_IGN)\n"
+            "os.execv(sys.executable, [sys.executable] + sys.argv[2:])\n"
+        )
+        for signum in (signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(signal=signum):
+                tag = "ignored_" + signum.name
+                count = len(self.calls())
+                process = subprocess.Popen(
+                    [sys.executable, "-c", launcher, str(int(signum)), str(BATON), "send",
+                     "--from", "claude", "--to", "codex", "--tag", tag, "--body", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cwd=str(self.work), env=self.environment({"BATON_FAKE_DELAY": "0.5"}),
+                    start_new_session=True,
+                )
+                try:
+                    process.stdin.write(b"A question.\n")
+                    process.stdin.close()
+                    process.stdin = None
+                    deadline = time.monotonic() + 5
+                    while len(self.calls()) == count and time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(len(self.calls()), count + 1)
+                    os.kill(process.pid, signum)
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 0, stderr.decode("utf-8"))
+                    self.assertIn(b"A canned reply.", stdout)
+                    self.assertEqual(len(self.entries(tag)), 2)
+                    self.assertFalse((self.state / tag / ".lock").exists())
+                finally:
+                    if process.poll() is None:
+                        os.kill(process.pid, signal.SIGINT)
+                        process.communicate(timeout=5)
+
+    def check_signal_cleanup(self, interrupt_signal):
+        for sender, target in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(target=target):
+                count = len(self.calls())
+                process = subprocess.Popen(
+                    [sys.executable, str(BATON), "send", "--from", sender, "--to", target,
+                     "--tag", "topic", "--body", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cwd=str(self.work), env=self.environment({"BATON_FAKE_DELAY": "60"}),
+                    start_new_session=True,
+                )
+                try:
+                    process.stdin.write(b"An interrupted question.\n")
+                    process.stdin.close()
+                    process.stdin = None
+                    deadline = time.monotonic() + 5
+                    while len(self.calls()) == count and time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(len(self.calls()), count + 1)
+                    self.assertTrue((self.state / "topic" / ".lock").is_dir())
+                    self.assertEqual(self.value(".lock/pid"), str(process.pid))
+                    self.assertEqual(len(self.entries()), 1)
+                    os.kill(process.pid, interrupt_signal)
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 1, stderr.decode("utf-8"))
+                    self.assertIn(b"interrupted", stderr)
+                    self.assertEqual(stdout, b"")
+                    self.assert_clean_failure()
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(self.calls()[-1]["pid"], 0)
+                finally:
+                    if process.poll() is None:
+                        os.kill(process.pid, signal.SIGINT)
+                        process.communicate(timeout=5)
+
+    def test_metadata_write_failure_keeps_both_entries_and_finishes_commit(self):
+        blocker = self.state / "topic" / "last_to" / "claude"
+        blocker.mkdir(parents=True)
+        result = self.send()
+        self.assert_failed(result, "Is a directory")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual([path.name for path in self.entries()], [
+            "0001-claude-codex.md", "0002-codex-claude.md",
+        ])
+        self.assertEqual(self.entries()[0].read_text(encoding="utf-8"), "A question.\n")
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "A canned reply.\n")
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+        self.assertEqual(self.value("sessions/codex"), self.session)
+        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("read/claude"), "2")
+        self.assertEqual(self.value("cwd"), str(self.work))
+        self.assertEqual(result.stdout, (
+            "== #topic reply from codex [2] (session {}) ==\nA canned reply.\n"
+        ).format(self.session))
+        self.assert_no_temporary_files()
+        self.assertEqual(list(blocker.parent.glob(".claude.*")), [])
+        blocker.rmdir()
+        self.assert_ok(self.send())
+
+    def test_metadata_failure_shows_every_entry_marked_read(self):
+        self.assert_ok(self.send("An unread question.\n", sender="codex", target="claude",
+                                 env={"BATON_FAKE_REPLY": "An unread answer.\n"}))
+        blocker = self.state / "topic" / "seen" / "codex"
+        blocker.mkdir(parents=True)
+        result = self.send(env={"BATON_FAKE_REPLY": "A committed answer.\n"})
+        self.assert_failed(result, "Is a directory")
+        self.assertEqual([path.name[:4] for path in self.entries()], ["0001", "0002", "0003", "0004"])
+        self.assertEqual(self.value("read/claude"), "4")
+        self.assertEqual(self.value("sessions/codex"), self.session)
+        self.assertEqual(self.value("last_to/claude"), "codex")
+        self.assertIn("--- [1] codex → claude ---\nAn unread question.\n", result.stdout)
+        self.assertIn("--- [2] claude → codex ---\nAn unread answer.\n", result.stdout)
+        self.assertIn("== #topic reply from codex [4]", result.stdout)
+        self.assertTrue(result.stdout.endswith("A committed answer.\n"))
+        self.assertNotIn("--- [3]", result.stdout)
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+
+    def test_interrupt_after_reply_commit_finishes_metadata_in_design_order(self):
+        script = runpy.run_path(str(BATON))
+        atomic_write = script["atomic_write"]
+        writes = []
+
+        def interrupt_after_reply(path, data):
+            atomic_write(path, data)
+            writes.append(path.relative_to(self.state / "topic").as_posix())
+            if path.name == "0002-codex-claude.md":
+                raise KeyboardInterrupt
+
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.dict(script["send"].__globals__, {"atomic_write": interrupt_after_reply}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            status = script["main"]([
+                "send", "--from", "claude", "--to", "codex", "--tag", "topic",
+                "--note", "A question.", "--cwd", str(self.work),
+            ])
+        self.assertEqual(status, 1)
+        self.assertIn("interrupted", stderr.getvalue())
+        self.assertTrue(stdout.getvalue().endswith("A canned reply.\n"))
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(writes[-5:], [
+            "sessions/codex", "cwd", "seen/codex", "last_to/claude", "read/claude",
+        ])
+        self.assertEqual(self.value("read/claude"), "2")
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+
+    def test_broken_output_pipe_returns_one_and_keeps_committed_reply_and_cursors(self):
+        with subprocess.Popen(
+            [sys.executable, str(BATON), "send", "--from", "claude", "--to", "codex",
+             "--tag", "topic", "--body", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(self.work), env=self.environment(),
+        ) as process:
+            process.stdout.close()
+            process.stdout = None
+            _, stderr = process.communicate(b"A question.\n", timeout=10)
+            self.assertEqual(process.returncode, 1, stderr.decode("utf-8"))
+            self.assertIn(b"output pipe closed", stderr)
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "A canned reply.\n")
+        self.assertEqual(self.value("sessions/codex"), self.session)
+        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("read/claude"), "2")
+        self.assertEqual(self.value("last_to/claude"), "codex")
+        self.assertEqual(self.value("cwd"), str(self.work))
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+        log = self.cli("log", "topic")
+        self.assert_ok(log)
+        self.assertIn("--- [2] codex → claude ---\nA canned reply.", log.stdout)
+        self.assert_ok(self.send(target=None))
+        self.assertEqual([path.name[:4] for path in self.entries()], ["0001", "0002", "0003", "0004"])
+        self.assertIn("resume", self.calls()[-1]["argv"])
+
+    def test_existing_lock_reports_live_or_dead_pid_and_is_never_removed(self):
+        self.assert_ok(self.send())
+        lock = self.state / "topic" / ".lock"
+        with subprocess.Popen([sys.executable, "-c", "pass"], cwd=str(self.work), env=self.environment()) as dead:
+            dead.wait(timeout=5)
+        for pid, status in ((os.getpid(), "alive"), (dead.pid, "dead")):
+            with self.subTest(status=status):
+                lock.mkdir()
+                (lock / "pid").write_text(str(pid) + "\n", encoding="utf-8")
+                before = self.entries()
+                for result in (self.send(), self.cli("reset", "topic")):
+                    self.assert_failed(result, "locked by another")
+                    self.assertIn("pid {} is {}".format(pid, status), result.stderr)
+                self.assertEqual(self.entries(), before)
+                self.assertEqual(self.value(".lock/pid"), str(pid))
+                (lock / "pid").unlink()
+                lock.rmdir()
+        self.assertEqual(len(self.calls()), 1)
+        self.assert_ok(self.send())
+
+    def test_unwritable_output_returns_one_and_keeps_committed_state(self):
+        with open(os.devnull, "rb") as output:
+            result = subprocess.run(
+                [sys.executable, str(BATON), "send", "--from", "claude", "--to", "codex",
+                 "--tag", "topic", "--body", "-"],
+                input=b"A question.\n", stdout=output, stderr=subprocess.PIPE,
+                cwd=str(self.work), env=self.environment(), timeout=10,
+            )
+        self.assertEqual(result.returncode, 1, result.stderr.decode("utf-8"))
+        self.assertNotIn(b"Exception ignored", result.stderr)
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("read/claude"), "2")
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+        self.assertIn("A canned reply.", self.cli("log", "topic").stdout)
+
+
+class ConfigAndCommandTests(IsolatedTest):
+    def test_seats_defaults_do_not_create_state(self):
+        result = self.cli("seats")
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, 'claude  {"adapter": "claude"}\ncodex  {"adapter": "codex"}\n')
+        self.assertFalse(self.state.exists())
+
+    def test_seat_options_merge_over_defaults_and_extra_seats_are_added(self):
+        model = uuid.uuid4().hex
+        self.write_config({"seats": {
+            "claude": {"adapter": "codex", "model": model},
+            "codex": {"effort": "high"},
+            "reviewer": {"adapter": "claude", "extra_args": ["--verbose"], "env": {"BATON_TEST_ENV": "value"}},
+        }})
+        result = self.cli("seats")
+        self.assert_ok(result)
+        seats = {name: json.loads(options) for name, options in (line.split("  ", 1) for line in result.stdout.splitlines())}
+        self.assertEqual(seats, {
+            "claude": {"adapter": "codex", "model": model},
+            "codex": {"adapter": "codex", "effort": "high"},
+            "reviewer": {"adapter": "claude", "extra_args": ["--verbose"], "env": ["BATON_TEST_ENV"]},
+        })
+        self.assert_ok(self.send(sender="codex", target="claude"))
+        self.assertEqual(self.calls()[-1]["agent"], "codex")
+        self.assertIn(model, self.calls()[-1]["argv"])
+
+    def test_seats_prints_env_keys_without_values(self):
+        value = "FAKE-" + uuid.uuid4().hex
+        self.write_config({"seats": {"codex": {"env": {
+            "BATON_TEST_ENV": value, "OTHER_ENV": "A private value.",
+        }}}})
+        result = self.cli("seats")
+        self.assert_ok(result)
+        self.assertIn('"env": ["BATON_TEST_ENV", "OTHER_ENV"]', result.stdout)
+        self.assertNotIn(value, result.stdout + result.stderr)
+        self.assertNotIn("A private value.", result.stdout + result.stderr)
+        self.assert_ok(self.send())
+        self.assertEqual(self.calls()[-1]["env"]["BATON_TEST_ENV"], value)
+
+    def test_config_path_precedence(self):
+        xdg = self.root / "xdg"
+        xdg_config = xdg / "baton" / "config.json"
+        home_config = self.home / ".config" / "baton" / "config.json"
+        for path, effort in ((self.config, "high"), (xdg_config, "medium"), (home_config, "low")):
+            self.write_config({"seats": {"codex": {"effort": effort}}}, path=path)
+        cases = (
+            ({"XDG_CONFIG_HOME": str(xdg)}, "high"),
+            ({"BATON_CONFIG": None, "XDG_CONFIG_HOME": str(xdg)}, "medium"),
+            ({"BATON_CONFIG": None, "XDG_CONFIG_HOME": None}, "low"),
+            ({"BATON_CONFIG": str(self.root / "missing"), "XDG_CONFIG_HOME": str(xdg)}, None),
+        )
+        for env, expected in cases:
+            with self.subTest(expected=expected):
+                result = self.cli("seats", env=env)
+                self.assert_ok(result)
+                codex = json.loads(result.stdout.splitlines()[1].split("  ", 1)[1])
+                self.assertEqual(codex.get("effort"), expected)
+
+    def test_invalid_config_is_reported_without_echoing_values(self):
+        bad_configs = [
+            [], {"seats": []}, {"seats": {"bad/name": {"adapter": "codex"}}},
+            {"seats": {"codex": []}}, {"seats": {"reviewer": {}}},
+            {"seats": {"codex": {"model": []}}},
+            {"seats": {"codex": {"extra_args": "--verbose"}}},
+            {"seats": {"codex": {"extra_args": [1]}}},
+            {"seats": {"codex": {"env": {"BAD=NAME": "value"}}}},
+            {"seats": {"codex": {"env": {"NAME": 1}}}},
+        ]
+        bad_configs += [{"timeout_sec": value} for value in (0, -1, True, "10", None, float("inf"), 10 ** 1000)]
+        for config in bad_configs:
+            with self.subTest(config=config):
+                self.write_config(config)
+                result = self.cli("seats")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        fake_value = "FAKE-" + uuid.uuid4().hex
+        self.config.write_text('{"seats": ' + fake_value, encoding="utf-8")
+        result = self.cli("seats")
+        self.assert_failed(result, "Invalid JSON config")
+        self.assertNotIn(fake_value, result.stderr)
+        self.assertFalse(self.state.exists())
+
+    def test_future_adapters_can_be_configured_but_not_called(self):
+        self.write_config({"seats": {
+            name: {"adapter": name} for name in ("opencode", "openai", "dsh")
+        }})
+        self.assert_ok(self.cli("seats"))
+        for name in ("opencode", "openai", "dsh"):
+            with self.subTest(adapter=name):
+                self.assert_failed(self.send(target=name), "is not implemented yet")
+        self.assertFalse(self.state.exists())
+        self.assert_ok(self.send(sender="openai", target="codex"))
+
+    def test_list_and_log_all_last_n_and_zero(self):
+        self.assert_ok(self.cli("list"))
+        self.assertFalse(self.state.exists())
+        self.assert_ok(self.send("First."))
+        self.assert_ok(self.send("Second.", sender="codex", target="claude"))
+        result = self.cli("list")
+        self.assert_ok(result)
+        self.assertIn("#topic  4 entries  " + str(self.work), result.stdout)
+        self.assertIn("    codex  " + self.session, result.stdout)
+        self.assertIn("    claude  " + self.value("sessions/claude"), result.stdout)
+        all_entries = self.cli("log", "topic")
+        self.assert_ok(all_entries)
+        self.assertEqual(all_entries.stdout.count("--- ["), 4)
+        last = self.cli("log", "#topic", "2")
+        self.assert_ok(last)
+        self.assertEqual(last.stdout.count("--- ["), 2)
+        self.assertNotIn("--- [2]", last.stdout)
+        self.assertTrue(last.stdout.startswith("--- [3]"))
+        self.assertEqual(self.cli("log", "topic", "0").stdout, "")
+        self.assertEqual(self.cli("log", "topic", "100").stdout, all_entries.stdout)
+        self.assert_failed(self.cli("log", "topic", "-1"), "zero or greater")
+        self.assert_failed(self.cli("log", "missing"), "No log")
+
+    def test_reset_one_or_all_seats_preserves_log_cwd_read_and_last_to(self):
+        self.assert_ok(self.send("First."))
+        self.assert_ok(self.send("Second.", sender="codex", target="claude"))
+        claude_session = self.value("sessions/claude")
+        before_log = self.cli("log", "topic").stdout
+        self.assert_ok(self.cli("reset", "topic", "codex"))
+        self.assertFalse((self.state / "topic" / "sessions" / "codex").exists())
+        self.assertFalse((self.state / "topic" / "seen" / "codex").exists())
+        self.assertEqual(self.value("sessions/claude"), claude_session)
+        self.assertEqual(self.value("seen/claude"), "4")
+        self.assertEqual(self.value("read/claude"), "2")
+        self.assertEqual(self.value("last_to/claude"), "codex")
+        self.assertEqual(self.value("cwd"), str(self.work))
+        self.assertEqual(self.cli("log", "topic").stdout, before_log)
+        self.assert_ok(self.send("Third.", target=None))
+        prompt = self.calls()[-1]["stdin"]
+        self.assertTrue(prompt.startswith("[baton #topic]"))
+        for number in range(1, 6):
+            self.assertIn("--- [{}]".format(number), prompt)
+        self.assertNotIn("resume", self.calls()[-1]["argv"])
+        self.assert_ok(self.cli("reset", "topic", "codex", "claude"))
+        for seat in ("codex", "claude"):
+            self.assertFalse((self.state / "topic" / "sessions" / seat).exists())
+            self.assertFalse((self.state / "topic" / "seen" / seat).exists())
+        self.assert_ok(self.send())
+        self.assert_ok(self.cli("reset", "topic"))
+        self.assertEqual(list((self.state / "topic" / "sessions").iterdir()), [])
+        self.assertEqual(list((self.state / "topic" / "seen").iterdir()), [])
+        self.assert_failed(self.cli("reset", "topic", "unknown"), "Unknown seat")
+        self.assert_failed(self.cli("reset", "missing"), "No log")
+
+    def test_usage_errors_return_one_and_help_returns_zero(self):
+        for args in ((), ("invalid",), ("send",), ("log",), ("send", "--unknown")):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("Traceback", result.stderr)
+        self.assert_ok(self.cli("--help"))
+
+
+class InstallerTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        for source in (INSTALL, BATON):
+            shutil.copy2(source, self.checkout / source.name)
+        shutil.copytree(ROOT / "skills", self.checkout / "skills")
+
+    def install(self, *args, env=None, script=None):
+        return self.run_command(["bash", script or self.checkout / "install.sh"] + list(args), env=env)
+
+    def test_install_repeat_and_uninstall_against_temp_home(self):
+        for name in (".claude", ".codex"):
+            (self.home / name).mkdir()
+        result = self.install()
+        self.assert_ok(result)
+        links = {
+            self.home / ".local" / "bin" / "baton": self.checkout / "baton",
+            self.home / ".claude" / "skills" / "baton": self.checkout / "skills" / "claude",
+            self.home / ".codex" / "skills" / "baton": self.checkout / "skills" / "codex",
+        }
+        for destination, source in links.items():
+            self.assertTrue(destination.is_symlink())
+            self.assertEqual(os.readlink(str(destination)), str(source))
+            self.assertIn(str(destination), result.stdout)
+        self.assert_ok(self.run_command([self.home / ".local" / "bin" / "baton", "--help"]))
+        self.assert_ok(self.install())
+        self.assert_ok(self.install("--uninstall"))
+        for destination in links:
+            self.assertFalse(destination.is_symlink())
+            self.assertTrue(destination.parent.is_dir())
+        self.assert_ok(self.install("--uninstall"))
+
+    def test_all_destination_roots_are_overridable(self):
+        binary = self.root / "custom bin"
+        claude = self.root / "custom claude"
+        codex = self.root / "custom codex"
+        claude.mkdir()
+        codex.mkdir()
+        env = {"BATON_BIN_DIR": binary, "BATON_CLAUDE_DIR": claude, "BATON_CODEX_DIR": codex}
+        self.assert_ok(self.install(env=env))
+        for path in (binary / "baton", claude / "skills" / "baton", codex / "skills" / "baton"):
+            self.assertTrue(path.is_symlink())
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assert_ok(self.install("--uninstall", env=env))
+        self.assertFalse((binary / "baton").exists())
+        self.assertFalse((claude / "skills" / "baton").exists())
+
+    def test_missing_agent_roots_are_skipped(self):
+        result = self.install()
+        self.assert_ok(result)
+        self.assertIn("directory missing", result.stdout)
+        self.assertFalse((self.home / ".claude").exists())
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
+
+    def test_non_symlink_files_and_directories_are_preserved(self):
+        binary = self.home / ".local" / "bin" / "baton"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("Keep this executable.", encoding="utf-8")
+        claude = self.home / ".claude" / "skills" / "baton"
+        claude.mkdir(parents=True)
+        (claude / "SKILL.md").write_text("Keep this skill.", encoding="utf-8")
+        codex = self.home / ".codex" / "skills" / "baton"
+        codex.parent.mkdir(parents=True)
+        codex.write_text("Keep this file.", encoding="utf-8")
+        result = self.install()
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.count("skipped (exists)"), 3)
+        self.assert_ok(self.install("--uninstall"))
+        self.assertEqual(binary.read_text(), "Keep this executable.")
+        self.assertEqual((claude / "SKILL.md").read_text(), "Keep this skill.")
+        self.assertEqual(codex.read_text(), "Keep this file.")
+
+    def test_install_and_uninstall_keep_foreign_symlinks_including_broken_links(self):
+        foreign = self.root / "foreign-target"
+        foreign.write_text("Keep this foreign file.", encoding="utf-8")
+        destinations = (
+            self.home / ".local" / "bin" / "baton",
+            self.home / ".claude" / "skills" / "baton",
+            self.home / ".codex" / "skills" / "baton",
+        )
+        targets = (foreign, self.root / "foreign-missing-target", self.root / "checkout-foreign" / "baton")
+        for destination, target in zip(destinations, targets):
+            destination.parent.mkdir(parents=True)
+            destination.symlink_to(target)
+        result = self.install()
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.count("skipped (exists)"), 3)
+        self.assert_ok(self.install("--uninstall"))
+        for destination, target in zip(destinations, targets):
+            self.assertTrue(destination.is_symlink())
+            self.assertEqual(os.readlink(str(destination)), str(target))
+        self.assertEqual(foreign.read_text(encoding="utf-8"), "Keep this foreign file.")
+
+    def test_install_replaces_relative_owned_links_even_with_different_or_missing_targets(self):
+        destinations = {
+            self.home / ".local" / "bin" / "baton": self.checkout / "baton",
+            self.home / ".claude" / "skills" / "baton": self.checkout / "skills" / "claude",
+            self.home / ".codex" / "skills" / "baton": self.checkout / "skills" / "codex",
+        }
+        for destination in destinations:
+            destination.parent.mkdir(parents=True)
+            destination.symlink_to(os.path.relpath(self.checkout / "missing-owned-target", destination.parent))
+        self.assert_ok(self.install())
+        for destination, source in destinations.items():
+            self.assertEqual(os.readlink(str(destination)), str(source))
+        self.assert_ok(self.install("--uninstall"))
+        for destination in destinations:
+            self.assertFalse(destination.is_symlink())
+
+    def test_missing_sources_are_skipped_and_owned_broken_links_are_uninstalled(self):
+        checkout = self.root / "incomplete-checkout"
+        checkout.mkdir()
+        script = checkout / "install.sh"
+        script.write_bytes(INSTALL.read_bytes())
+        executable = checkout / "baton"
+        executable.write_text("An installer fixture.", encoding="utf-8")
+        for name in (".claude", ".codex"):
+            (self.home / name).mkdir()
+        result = self.install(script=script)
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.count("source missing"), 2)
+        executable.unlink()
+        destination = self.home / ".local" / "bin" / "baton"
+        self.assertTrue(destination.is_symlink())
+        self.assert_ok(self.install("--uninstall", script=script))
+        self.assertFalse(destination.is_symlink())
+
+    def test_installer_usage_error_does_not_mutate_home(self):
+        self.assertEqual(self.install("--invalid").returncode, 1)
+        self.assertEqual(self.install("--uninstall", "extra").returncode, 1)
+        self.assert_ok(self.install("--help"))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
