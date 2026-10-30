@@ -1,3 +1,5 @@
+日本語: [README.ja.md](README.ja.md)
+
 # baton
 
 Pass requests between AI coding agents in named, persistent conversations
