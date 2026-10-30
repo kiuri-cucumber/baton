@@ -2,7 +2,7 @@
 
 Pass requests between AI coding agents in named, persistent conversations
 (tags). Each seat keeps its own agent session; everyone shares a plain-file
-log. Stage 1 supports the Claude Code and Codex CLIs, one target per send.
+log. Supports the Claude Code, Codex, and OpenCode CLIs, one target per send.
 Requires Python 3.9+ and the target CLI on `PATH`; no Python packages.
 Works on macOS and Linux.
 
@@ -15,8 +15,10 @@ Works on macOS and Linux.
 ```
 
 The installer symlinks the executable into `${BATON_BIN_DIR:-$HOME/.local/bin}`
-and installs skills into existing `~/.claude` and `~/.codex` directories.
-Override those roots with `BATON_CLAUDE_DIR` and `BATON_CODEX_DIR`.
+and installs skills into existing `~/.claude`, `~/.codex`, and
+`${XDG_CONFIG_HOME:-$HOME/.config}/opencode` directories (under `skills/baton`).
+Override the Claude and Codex roots with `BATON_CLAUDE_DIR` and `BATON_CODEX_DIR`;
+OpenCode's root follows `XDG_CONFIG_HOME`.
 It skips missing components and existing paths unless they are symlinks already
 pointing into this checkout. Other existing paths print `skipped (exists)`.
 Uninstall removes only links pointing into this checkout. Keep the checkout
@@ -43,7 +45,7 @@ over built-in options by key. Example from [DESIGN.md](DESIGN.md):
 }
 ```
 
-OpenCode, HTTP API, and dsh adapters are planned; sending to them currently
+HTTP API and dsh adapters are planned; sending to them currently
 reports an error. Seats can also set `extra_args` (strings appended to CLI
 options), `env` (child environment overrides), and Codex `service_tier`.
 `--model` and `--effort` override seat options for one send. Never put secrets
@@ -51,6 +53,28 @@ in config; `key_env` names an environment variable for future API adapters and
 is never expanded into stored options.
 Seat names allow ASCII letters, digits, and underscores (`[A-Za-z0-9_]+`).
 `baton seats` displays environment variable names, never their values.
+
+## OpenCode
+
+The `deepseek` seat in the config example uses OpenCode:
+
+```json
+"deepseek": {"adapter": "opencode", "model": "opencode-go/deepseek-v4.1-flash"}
+```
+
+Prompts go through stdin; each tag resumes its OpenCode session with `--session`.
+Only the final message's text parts become the reply; earlier tool-step narration
+is omitted. `model` maps to `-m`; `effort` adds a variant as `model#effort` and
+requires a model. Seat options `agent_read` / `agent_write` override the default
+`plan` / `build` agents.
+
+Read-only sends use `--agent plan`. `--write` uses `--agent build --auto`.
+**OpenCode has no sandbox for `--write`: `--auto` approves whatever its config
+does not deny.**
+
+The OpenCode skill sends with `--from opencode`; add
+`"opencode": {"adapter": "opencode"}` to `seats` to use it. Built-in seats remain
+`claude` and `codex`.
 
 ## Usage
 

@@ -208,7 +208,7 @@ def load_config() -> Config:
     for name, options in seats.items():
         if not isinstance(options.get("adapter"), str) or not options["adapter"]:
             raise BatonError("Seat '{}' requires an adapter.".format(name))
-        for key in ("model", "effort", "service_tier", "key_env"):
+        for key in ("model", "effort", "service_tier", "key_env", "agent_read", "agent_write"):
             if key in options and (
                 not isinstance(options[key], str) or not options[key] or "\x00" in options[key]
             ):
@@ -269,7 +269,7 @@ class Adapter:
             stderr_tail(req.stderr_path),
         )
 
-    def execute(self, argv: List[str], req: Request) -> bytes:
+    def execute(self, argv: List[str], req: Request, check: bool = True) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env.update(req.options.get("env", {}))
         env.pop("CLAUDECODE", None)
@@ -297,10 +297,10 @@ class Adapter:
                         process.wait()
                     errors.seek(0)
                     atomic_write(req.stderr_path, errors.read())
-                if process.returncode != 0:
+                if check and process.returncode != 0:
                     raise self.fail(req, "exited with status {}".format(process.returncode))
                 output.seek(0)
-                return output.read()
+                return subprocess.CompletedProcess(argv, process.returncode, stdout=output.read())
         except subprocess.TimeoutExpired:
             raise self.fail(req, "timed out after {} seconds".format(req.timeout)) from None
         except KeyboardInterrupt:
@@ -331,7 +331,7 @@ class CodexAdapter(Adapter):
             else:
                 argv += ["-s", sandbox, "-C", str(req.cwd)]
             argv += req.options.get("extra_args", []) + ["-"]
-            events = self.execute(argv, req)
+            events = self.execute(argv, req).stdout
             session_id = req.session_id
             if session_id is None:
                 for line in events.splitlines():
@@ -365,7 +365,7 @@ class ClaudeAdapter(Adapter):
         if req.effort is not None:
             argv += ["--effort", req.effort]
         argv += req.options.get("extra_args", [])
-        stdout = self.execute(argv, req)
+        stdout = self.execute(argv, req).stdout
         try:
             text = stdout.decode("utf-8")
         except UnicodeError:
@@ -373,7 +373,58 @@ class ClaudeAdapter(Adapter):
         return Reply(text, session_id)
 
 
-ADAPTERS = {"codex": CodexAdapter(), "claude": ClaudeAdapter()}
+class OpenCodeAdapter(Adapter):
+    name = "opencode"
+
+    def run(self, req: Request) -> Reply:
+        model = req.model
+        if req.effort is not None:
+            if not model:
+                raise AdapterError("opencode effort needs a model")
+            model += "#" + req.effort
+        agent = req.options.get("agent_write", "build") if req.write else req.options.get("agent_read", "plan")
+        argv = ["opencode", "run", "--format", "json", "--agent", agent]
+        if req.write:
+            argv += ["--auto"]
+        if req.session_id:
+            argv += ["--session", req.session_id]
+        else:
+            argv += ["--title", req.prompt.split("\n", 1)[0]]
+        if model is not None:
+            argv += ["-m", model]
+        argv += req.options.get("extra_args", [])
+        result = self.execute(argv, req, check=False)
+        session_id = None
+        parts = []
+        errors = []
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if session_id is None and isinstance(event.get("sessionID"), str):
+                session_id = event["sessionID"]
+            if event.get("type") == "error":
+                error = event.get("error")
+                message = error.get("message") if isinstance(error, dict) else None
+                errors.append(message if isinstance(message, str) and message else "error event")
+            elif event.get("type") == "text":
+                part = event.get("part")
+                if isinstance(part, dict) and isinstance(part.get("messageID"), str) \
+                        and isinstance(part.get("text"), str):
+                    parts.append((part["messageID"], part["text"]))
+        if result.returncode != 0:
+            errors.insert(0, "exited with status {}".format(result.returncode))
+        if errors:
+            raise self.fail(req, "; ".join(errors))
+        last_message = parts[-1][0] if parts else None
+        text = "".join(text for message_id, text in parts if message_id == last_message)
+        return Reply(text, req.session_id if session_id is None else session_id)
+
+
+ADAPTERS = {"codex": CodexAdapter(), "claude": ClaudeAdapter(), "opencode": OpenCodeAdapter()}
 
 
 def load_entries(directory: Path) -> List[Entry]:

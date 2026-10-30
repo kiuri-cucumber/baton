@@ -164,12 +164,21 @@ failure (tail 20 lines).
 |---|---|---|---|---|---|
 | codex | `codex exec --json --skip-git-repo-check -o FILE -s read-only -C CWD -` | `codex exec resume SID … -c sandbox_mode="…" -` | first `thread_id` in JSONL | `read-only` | `workspace-write` |
 | claude | `claude -p --output-format text --session-id UUID` | `claude -p … -r UUID` | uuid4 made by baton | `--permission-mode dontAsk --disallowedTools "Edit Write NotebookEdit"` | `--permission-mode acceptEdits` |
-| opencode (stage 3) | `opencode run --format json [--model M] MSG` | `… --session SID` | from JSON events | agent/permission config, see stage 3 | |
+| opencode | `opencode run --format json --agent plan --title "[baton #TAG] request from FROM" [-m M]`, prompt on stdin | `… --session SID` (no `--title`) | `sessionID` of the events | `--agent plan` | `--agent build --auto` |
 | openai (stage 4) | POST `{base_url}/chat/completions` via urllib | stateless: full log resent | none | text only, never edits | not supported (error) |
 | dsh (stage 5) | headless `dsh --profile … --patch …`, JSON-RPC over stdio | session id | baton-made | TBD in stage 5 | |
 
 - codex: `model` → `-m`, `effort` → `-c model_reasoning_effort="E"`, seat
   option `service_tier` → `-c service_tier="…"`.
+- opencode: `model` → `-m`; `effort` → appended as a variant `M#E` (only
+  when a model is set; otherwise error "opencode effort needs a model").
+  Output is JSON lines. Reply = the `part.text` of all `type:"text"` events
+  whose `part.messageID` equals the last text event's messageID, joined in
+  order (drops narration from earlier steps). Any `type:"error"` event or a
+  non-zero exit is a failure; its `error.message` goes into the error. Seat
+  options `agent_read` / `agent_write` override `plan` / `build`. Write mode
+  has no sandbox in OpenCode (`--auto` approves whatever its config does not
+  deny); README must say so.
 - claude: `model` → `--model`, `effort` → `--effort`. `CLAUDECODE` is removed
   from the child env.
 - Every child runs with `cwd` = the tag's cwd and stdin = the prompt (except
@@ -235,7 +244,8 @@ side, readable on a phone.
 - symlinks `baton` into `${BATON_BIN_DIR:-~/.local/bin}`,
 - symlinks `skills/claude` → `~/.claude/skills/baton` if `~/.claude` exists,
 - symlinks `skills/codex` → `~/.codex/skills/baton` if `~/.codex` exists,
-- (stage 3) installs an OpenCode command if `~/.config/opencode` exists,
+- symlinks `skills/opencode` → `${XDG_CONFIG_HOME:-~/.config}/opencode/skills/baton`
+  if that opencode dir exists,
 - skips anything missing, never overwrites anything it did not create: an
   existing path is replaced only if it is a symlink already pointing into
   this repo; otherwise it prints "skipped (exists)". Prints what it did.

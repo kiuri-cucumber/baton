@@ -208,11 +208,11 @@ class AdapterTests(IsolatedTest):
 
     def test_child_environment_is_guarded_after_seat_env_overrides(self):
         self.write_config({"seats": {
-            name: {"env": {
+            name: {"adapter": name, "env": {
                 "CLAUDECODE": "nested", "BATON_ACTIVE": "", "BATON_TEST_ENV": "configured",
-            }} for name in ("claude", "codex")
+            }} for name in ("claude", "codex", "opencode")
         }})
-        for sender, target in (("claude", "codex"), ("codex", "claude")):
+        for sender, target in (("claude", "codex"), ("codex", "claude"), ("claude", "opencode")):
             with self.subTest(target=target):
                 self.assert_ok(self.send(sender=sender, target=target, env={"CLAUDECODE": "parent"}))
                 self.assertEqual(self.calls()[-1]["env"], {
@@ -260,6 +260,153 @@ class AdapterTests(IsolatedTest):
         self.assert_ok(self.cli("list"))
         self.assertEqual(list((self.state / "topic" / "sessions").iterdir()), [])
         self.assertEqual(list((self.state / "topic" / "seen").iterdir()), [])
+
+
+class OpenCodeAdapterTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.session = "ses_" + uuid.uuid4().hex
+        self.env["BATON_FAKE_SESSION"] = self.session
+        self.configure()
+
+    def configure(self, **options):
+        self.write_config({"seats": {"opencode": dict(adapter="opencode", **options)}})
+
+    def test_new_read_only_then_continue_write_exact_argv(self):
+        body = "First question.\nKeep this text verbatim.\n"
+        self.assert_ok(self.send(body, target="opencode"))
+        self.assert_ok(self.send("A follow-up.", target=None, extra=("--write",)))
+        first, second = self.calls()
+        self.assertEqual(first["agent"], "opencode")
+        self.assertEqual(first["argv"], [
+            "run", "--format", "json", "--agent", "plan",
+            "--title", "[baton #topic] request from claude",
+        ])
+        self.assertEqual(second["argv"], [
+            "run", "--format", "json", "--agent", "build", "--auto", "--session", self.session,
+        ])
+        self.assertEqual(first["cwd"], str(self.work))
+        self.assertTrue(first["stdin"].startswith("[baton #topic] request from claude\n"))
+        self.assertIn(body, first["stdin"])
+        self.assertIn("Do not change files.", first["stdin"])
+        self.assertTrue(second["stdin"].startswith("baton, continued (#topic)."))
+        self.assertIn("You may change files this time.", second["stdin"])
+        self.assertNotIn(body, second["stdin"])
+        self.assertEqual(self.value("sessions/opencode"), self.session)
+        self.assertEqual(self.value("seen/opencode"), "4")
+
+    def test_new_write_then_continue_read_only_exact_argv(self):
+        self.assert_ok(self.send(target="opencode", extra=("--write",)))
+        self.assert_ok(self.send(target="opencode"))
+        first, second = self.calls()
+        self.assertEqual(first["argv"], [
+            "run", "--format", "json", "--agent", "build", "--auto",
+            "--title", "[baton #topic] request from claude",
+        ])
+        self.assertEqual(second["argv"], [
+            "run", "--format", "json", "--agent", "plan", "--session", self.session,
+        ])
+
+    def test_model_effort_cli_overrides_and_extra_args(self):
+        model, override = uuid.uuid4().hex, uuid.uuid4().hex
+        self.configure(model=model, extra_args=["--attach", "http://localhost:1234"])
+        self.assert_ok(self.send(target="opencode"))
+        self.configure(model=model, effort="high", extra_args=["--attach", "http://localhost:1234"])
+        self.assert_ok(self.send(target="opencode"))
+        self.assert_ok(self.send(target="opencode", extra=("--model", override, "--effort", "low")))
+        for call, expected in zip(self.calls(), (model, model + "#high", override + "#low")):
+            self.assertEqual(call["argv"][-4:], ["-m", expected, "--attach", "http://localhost:1234"])
+
+    def test_effort_without_model_fails_before_launch(self):
+        for options, extra in (({"effort": "high"}, ()), ({}, ("--effort", "low"))):
+            with self.subTest(options=options):
+                self.configure(**options)
+                result = self.send(target="opencode", extra=extra)
+                self.assert_failed(result, "opencode effort needs a model")
+                self.assertEqual(self.calls(), [])
+                self.assert_clean_failure()
+        model = uuid.uuid4().hex
+        self.configure(effort="high")
+        self.assert_ok(self.send(target="opencode", extra=("--model", model)))
+        self.assertEqual(self.calls()[-1]["argv"][-2:], ["-m", model + "#high"])
+
+    def test_agent_read_and_agent_write_overrides(self):
+        self.configure(agent_read="reviewer", agent_write="editor")
+        self.assert_ok(self.send(target="opencode"))
+        self.assert_ok(self.send(target="opencode", extra=("--write",)))
+        first, second = self.calls()
+        self.assertEqual(first["argv"], [
+            "run", "--format", "json", "--agent", "reviewer",
+            "--title", "[baton #topic] request from claude",
+        ])
+        self.assertEqual(second["argv"], [
+            "run", "--format", "json", "--agent", "editor", "--auto", "--session", self.session,
+        ])
+
+    def test_invalid_agent_overrides_are_rejected(self):
+        for key in ("agent_read", "agent_write"):
+            for value in (None, "", 1, [], "bad\x00agent"):
+                with self.subTest(key=key, value=value):
+                    self.configure(**{key: value})
+                    self.assert_failed(self.cli("seats"), "option '{}' must be a nonempty string".format(key))
+        self.assertFalse(self.state.exists())
+
+    def test_tool_run_joins_only_final_message_parts_and_ignores_noise(self):
+        reply = "First line.\n\nFinal answer: 日本語.\n"
+        result = self.send(target="opencode", env={"BATON_FAKE_REPLY": reply})
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, (
+            "== #topic reply from opencode [2] (session {}) ==\n" + reply
+        ).format(self.session))
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), reply)
+        self.assertEqual(self.value("sessions/opencode"), self.session)
+
+    def test_error_event_fails_even_after_text_with_zero_or_nonzero_exit(self):
+        message = "Model unavailable: " + uuid.uuid4().hex
+        for status in (0, 1):
+            with self.subTest(status=status):
+                result = self.send(target="opencode", env={
+                    "BATON_FAKE_ERROR": message, "BATON_FAKE_EXIT": str(status),
+                    "BATON_FAKE_STDERR": "Provider diagnostic.\n",
+                })
+                self.assert_failed(result, message)
+                if status:
+                    self.assertIn("exited with status 1", result.stderr)
+                self.assertIn("Provider diagnostic.", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assert_clean_failure()
+
+    def test_nonzero_exit_without_error_event_is_a_failure(self):
+        result = self.send(target="opencode", env={"BATON_FAKE_EXIT": "7"})
+        self.assert_failed(result, "exited with status 7")
+        self.assertEqual(result.stdout, "")
+        self.assert_clean_failure()
+
+    def test_empty_final_message_does_not_fall_back_to_narration(self):
+        for env in ({"BATON_FAKE_REPLY": ""}, {"BATON_FAKE_REPLY": " \n\t"}, {"BATON_FAKE_NO_OUTPUT": "1"}):
+            with self.subTest(env=env):
+                result = self.send(target="opencode", env=env)
+                self.assert_failed(result, "empty reply")
+                self.assert_clean_failure()
+
+    def test_missing_or_invalid_session_id_is_a_failure(self):
+        cases = [{"BATON_FAKE_NO_SESSION": "1"}] + [
+            {"BATON_FAKE_SESSION": value} for value in ("", " ", "first\nsecond", "first\rsecond")
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                self.assert_failed(self.send(target="opencode", env=env), "missing or invalid session id")
+                self.assert_clean_failure()
+
+    def test_failed_continuation_preserves_history_and_can_retry(self):
+        self.assert_ok(self.send(target="opencode"))
+        before = {path.relative_to(self.state): path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        self.assert_failed(self.send(target=None, env={"BATON_FAKE_ERROR": "Provider failed."}), "Provider failed.")
+        after = {path.relative_to(self.state): path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
+        self.assert_no_temporary_files()
+        self.assert_ok(self.send(target=None))
+        self.assertEqual([path.name[:4] for path in self.entries()], ["0001", "0002", "0003", "0004"])
 
 
 class ConversationTests(IsolatedTest):
@@ -643,9 +790,9 @@ class FailureTests(IsolatedTest):
         self.assert_failed(self.send(env={"PATH": str(empty_path)}), "could not run")
         self.assert_clean_failure()
 
-    def test_timeout_comes_from_config_and_cleans_up_both_adapters(self):
-        self.write_config({"timeout_sec": 0.3})
-        for sender, target in (("claude", "codex"), ("codex", "claude")):
+    def test_timeout_comes_from_config_and_cleans_up_all_adapters(self):
+        self.write_config({"timeout_sec": 0.3, "seats": {"opencode": {"adapter": "opencode"}}})
+        for sender, target in (("claude", "codex"), ("codex", "claude"), ("claude", "opencode")):
             with self.subTest(target=target):
                 start = time.monotonic()
                 result = self.send(sender=sender, target=target, env={
@@ -1000,10 +1147,10 @@ class ConfigAndCommandTests(IsolatedTest):
 
     def test_future_adapters_can_be_configured_but_not_called(self):
         self.write_config({"seats": {
-            name: {"adapter": name} for name in ("opencode", "openai", "dsh")
+            name: {"adapter": name} for name in ("openai", "dsh")
         }})
         self.assert_ok(self.cli("seats"))
-        for name in ("opencode", "openai", "dsh"):
+        for name in ("openai", "dsh"):
             with self.subTest(adapter=name):
                 self.assert_failed(self.send(target=name), "is not implemented yet")
         self.assertFalse(self.state.exists())
@@ -1075,6 +1222,7 @@ class ConfigAndCommandTests(IsolatedTest):
 class InstallerTests(IsolatedTest):
     def setUp(self):
         super().setUp()
+        self.opencode = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
         self.checkout = self.root / "checkout"
         self.checkout.mkdir()
         for source in (INSTALL, BATON):
@@ -1087,12 +1235,14 @@ class InstallerTests(IsolatedTest):
     def test_install_repeat_and_uninstall_against_temp_home(self):
         for name in (".claude", ".codex"):
             (self.home / name).mkdir()
+        self.opencode.mkdir(parents=True)
         result = self.install()
         self.assert_ok(result)
         links = {
             self.home / ".local" / "bin" / "baton": self.checkout / "baton",
             self.home / ".claude" / "skills" / "baton": self.checkout / "skills" / "claude",
             self.home / ".codex" / "skills" / "baton": self.checkout / "skills" / "codex",
+            self.opencode / "skills" / "baton": self.checkout / "skills" / "opencode",
         }
         for destination, source in links.items():
             self.assertTrue(destination.is_symlink())
@@ -1110,16 +1260,34 @@ class InstallerTests(IsolatedTest):
         binary = self.root / "custom bin"
         claude = self.root / "custom claude"
         codex = self.root / "custom codex"
+        xdg = self.root / "custom xdg"
         claude.mkdir()
         codex.mkdir()
-        env = {"BATON_BIN_DIR": binary, "BATON_CLAUDE_DIR": claude, "BATON_CODEX_DIR": codex}
+        (xdg / "opencode").mkdir(parents=True)
+        env = {"BATON_BIN_DIR": binary, "BATON_CLAUDE_DIR": claude, "BATON_CODEX_DIR": codex,
+               "XDG_CONFIG_HOME": xdg}
         self.assert_ok(self.install(env=env))
-        for path in (binary / "baton", claude / "skills" / "baton", codex / "skills" / "baton"):
+        paths = (binary / "baton", claude / "skills" / "baton", codex / "skills" / "baton",
+                 xdg / "opencode" / "skills" / "baton")
+        for path in paths:
             self.assertTrue(path.is_symlink())
         self.assertEqual(list(self.home.iterdir()), [])
         self.assert_ok(self.install("--uninstall", env=env))
-        self.assertFalse((binary / "baton").exists())
-        self.assertFalse((claude / "skills" / "baton").exists())
+        for path in paths:
+            self.assertFalse(path.is_symlink())
+
+    def test_opencode_defaults_to_home_config_when_xdg_is_unset_or_empty(self):
+        opencode = self.home / ".config" / "opencode"
+        opencode.mkdir(parents=True)
+        destination = opencode / "skills" / "baton"
+        for value in (None, ""):
+            with self.subTest(xdg=value):
+                env = {"XDG_CONFIG_HOME": value}
+                self.assert_ok(self.install(env=env))
+                self.assertEqual(destination.resolve(), self.checkout / "skills" / "opencode")
+                self.assertFalse(self.opencode.exists())
+                self.assert_ok(self.install("--uninstall", env=env))
+                self.assertFalse(destination.is_symlink())
 
     def test_missing_agent_roots_are_skipped(self):
         result = self.install()
@@ -1127,6 +1295,7 @@ class InstallerTests(IsolatedTest):
         self.assertIn("directory missing", result.stdout)
         self.assertFalse((self.home / ".claude").exists())
         self.assertFalse((self.home / ".codex").exists())
+        self.assertFalse(self.opencode.exists())
         self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
 
     def test_non_symlink_files_and_directories_are_preserved(self):
@@ -1139,13 +1308,17 @@ class InstallerTests(IsolatedTest):
         codex = self.home / ".codex" / "skills" / "baton"
         codex.parent.mkdir(parents=True)
         codex.write_text("Keep this file.", encoding="utf-8")
+        opencode = self.opencode / "skills" / "baton"
+        opencode.mkdir(parents=True)
+        (opencode / "SKILL.md").write_text("Keep this OpenCode skill.", encoding="utf-8")
         result = self.install()
         self.assert_ok(result)
-        self.assertEqual(result.stdout.count("skipped (exists)"), 3)
+        self.assertEqual(result.stdout.count("skipped (exists)"), 4)
         self.assert_ok(self.install("--uninstall"))
         self.assertEqual(binary.read_text(), "Keep this executable.")
         self.assertEqual((claude / "SKILL.md").read_text(), "Keep this skill.")
         self.assertEqual(codex.read_text(), "Keep this file.")
+        self.assertEqual((opencode / "SKILL.md").read_text(), "Keep this OpenCode skill.")
 
     def test_install_and_uninstall_keep_foreign_symlinks_including_broken_links(self):
         foreign = self.root / "foreign-target"
@@ -1154,14 +1327,16 @@ class InstallerTests(IsolatedTest):
             self.home / ".local" / "bin" / "baton",
             self.home / ".claude" / "skills" / "baton",
             self.home / ".codex" / "skills" / "baton",
+            self.opencode / "skills" / "baton",
         )
-        targets = (foreign, self.root / "foreign-missing-target", self.root / "checkout-foreign" / "baton")
+        targets = (foreign, self.root / "foreign-missing-target", self.root / "checkout-foreign" / "baton",
+                   self.root / "foreign-missing-skill")
         for destination, target in zip(destinations, targets):
             destination.parent.mkdir(parents=True)
             destination.symlink_to(target)
         result = self.install()
         self.assert_ok(result)
-        self.assertEqual(result.stdout.count("skipped (exists)"), 3)
+        self.assertEqual(result.stdout.count("skipped (exists)"), 4)
         self.assert_ok(self.install("--uninstall"))
         for destination, target in zip(destinations, targets):
             self.assertTrue(destination.is_symlink())
@@ -1173,6 +1348,7 @@ class InstallerTests(IsolatedTest):
             self.home / ".local" / "bin" / "baton": self.checkout / "baton",
             self.home / ".claude" / "skills" / "baton": self.checkout / "skills" / "claude",
             self.home / ".codex" / "skills" / "baton": self.checkout / "skills" / "codex",
+            self.opencode / "skills" / "baton": self.checkout / "skills" / "opencode",
         }
         for destination in destinations:
             destination.parent.mkdir(parents=True)
@@ -1193,9 +1369,10 @@ class InstallerTests(IsolatedTest):
         executable.write_text("An installer fixture.", encoding="utf-8")
         for name in (".claude", ".codex"):
             (self.home / name).mkdir()
+        self.opencode.mkdir(parents=True)
         result = self.install(script=script)
         self.assert_ok(result)
-        self.assertEqual(result.stdout.count("source missing"), 2)
+        self.assertEqual(result.stdout.count("source missing"), 3)
         executable.unlink()
         destination = self.home / ".local" / "bin" / "baton"
         self.assertTrue(destination.is_symlink())

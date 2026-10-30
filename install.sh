@@ -5,6 +5,7 @@ SOURCE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 BIN_DIR="${BATON_BIN_DIR:-$HOME/.local/bin}"
 CLAUDE_DIR="${BATON_CLAUDE_DIR:-$HOME/.claude}"
 CODEX_DIR="${BATON_CODEX_DIR:-$HOME/.codex}"
+OPENCODE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 UNINSTALL=0
 
 case "${1:-}" in
@@ -58,4 +59,9 @@ if [ -d "$CODEX_DIR" ] || [ "$UNINSTALL" = 1 ]; then
     manage_link "$SOURCE_DIR/skills/codex" "$CODEX_DIR/skills/baton"
 else
     echo "Skipped $CODEX_DIR (directory missing)"
+fi
+if [ -d "$OPENCODE_DIR" ] || [ "$UNINSTALL" = 1 ]; then
+    manage_link "$SOURCE_DIR/skills/opencode" "$OPENCODE_DIR/skills/baton"
+else
+    echo "Skipped $OPENCODE_DIR (directory missing)"
 fi
