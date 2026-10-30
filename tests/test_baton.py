@@ -1,3 +1,4 @@
+import fcntl
 import io
 import html
 from html.parser import HTMLParser
@@ -36,6 +37,7 @@ class IsolatedTest(unittest.TestCase):
         self.state = self.root / "state"
         self.config = self.root / "config.json"
         self.record = self.root / "calls.jsonl"
+        self.rpc_record = self.root / "rpc.jsonl"
         self.work = self.root / "working directory"
         self.work.mkdir()
         self.session = str(uuid.uuid4())
@@ -49,6 +51,7 @@ class IsolatedTest(unittest.TestCase):
             "BATON_HOME": str(self.state),
             "BATON_CONFIG": str(self.config),
             "BATON_FAKE_RECORD": str(self.record),
+            "BATON_FAKE_RPC_RECORD": str(self.rpc_record),
             "BATON_FAKE_SESSION": self.session,
             "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": os.pathsep.join((str(FAKES), str(Path(sys.executable).parent), os.defpath)),
@@ -96,6 +99,10 @@ class IsolatedTest(unittest.TestCase):
     def entries(self, tag="topic"):
         return sorted((self.state / tag / "msgs").glob("*.md"))
 
+    def rpc_messages(self, method=None):
+        messages = [json.loads(line)["message"] for line in self.rpc_record.read_text(encoding="utf-8").splitlines()]
+        return [message for message in messages if method is None or message.get("method") == method]
+
     def value(self, relative, tag="topic"):
         return (self.state / tag / relative).read_text(encoding="utf-8").strip()
 
@@ -135,6 +142,7 @@ class IsolatedTest(unittest.TestCase):
 
 class AdapterTests(IsolatedTest):
     def test_codex_new_read_only_then_resume_write_exact_argv(self):
+        self.write_config({"seats": {"codex": {"transport": "exec"}}})
         self.assert_ok(self.send())
         self.assert_ok(self.send("A follow-up.", extra=("--write",)))
         first, second = self.calls()
@@ -146,6 +154,7 @@ class AdapterTests(IsolatedTest):
         self.assertEqual(first["cwd"], str(self.work))
 
     def test_codex_new_write_then_resume_read_only_exact_argv(self):
+        self.write_config({"seats": {"codex": {"transport": "exec"}}})
         self.assert_ok(self.send(extra=("--write",)))
         self.assert_ok(self.send())
         first, second = self.calls()
@@ -155,6 +164,7 @@ class AdapterTests(IsolatedTest):
     def test_codex_config_options_and_cli_overrides(self):
         configured_model, override_model = uuid.uuid4().hex, uuid.uuid4().hex
         self.write_config({"seats": {"codex": {
+            "transport": "exec",
             "model": configured_model, "effort": "high", "service_tier": "flex",
             "extra_args": ["--color", "never"], "env": {"BATON_TEST_ENV": "seat value"},
         }}})
@@ -180,6 +190,7 @@ class AdapterTests(IsolatedTest):
         first, second = self.calls()
         self.assertEqual(first["argv"], [
             "-p", "--output-format", "text", "--session-id", session,
+            "--name", first["stdin"].split("\n", 1)[0],
             "--permission-mode", "dontAsk", "--disallowedTools", "Edit Write NotebookEdit",
         ])
         self.assertEqual(second["argv"], [
@@ -201,6 +212,7 @@ class AdapterTests(IsolatedTest):
         first, second = self.calls()
         self.assertEqual(first["argv"], [
             "-p", "--output-format", "text", "--session-id", session,
+            "--name", first["stdin"].split("\n", 1)[0],
             "--permission-mode", "acceptEdits", "--model", configured_model,
             "--effort", "high", "--verbose",
         ])
@@ -226,7 +238,7 @@ class AdapterTests(IsolatedTest):
                 })
 
     def test_custom_seat_routes_through_its_adapter_and_keeps_own_session(self):
-        self.write_config({"seats": {"Reviewer_2": {"adapter": "codex"}}})
+        self.write_config({"seats": {"Reviewer_2": {"adapter": "codex", "transport": "exec"}}})
         self.assert_ok(self.send(target="Reviewer_2"))
         self.assert_ok(self.send(target=None))
         self.assertEqual([call["agent"] for call in self.calls()], ["codex", "codex"])
@@ -266,6 +278,280 @@ class AdapterTests(IsolatedTest):
         self.assert_ok(self.cli("list"))
         self.assertEqual(list((self.state / "topic" / "sessions").iterdir()), [])
         self.assertEqual(list((self.state / "topic" / "seen").iterdir()), [])
+
+
+class CodexAppServerTests(IsolatedTest):
+    def test_default_transport_new_and_resume_params_in_both_sandboxes(self):
+        model, override = uuid.uuid4().hex, uuid.uuid4().hex
+        self.write_config({"seats": {"codex": {
+            "model": model, "effort": "high", "service_tier": "flex", "extra_args": ["--example"],
+        }}})
+        for write in (False, True):
+            with self.subTest(write=write):
+                tag = "write" if write else "read"
+                self.rpc_record.unlink(missing_ok=True)
+                self.assert_ok(self.send(tag=tag, extra=("--write",) if write else ()))
+                self.assert_ok(self.send(tag=tag, extra=("--model", override, "--effort", "low")
+                                         + (() if write else ("--write",))))
+                messages = self.rpc_messages()
+                self.assertEqual([message["method"] for message in messages], [
+                    "initialize", "initialized", "thread/start", "thread/name/set", "turn/start",
+                    "initialize", "initialized", "thread/resume", "turn/start",
+                ])
+                self.assertEqual(messages[0]["id"], 1)
+                self.assertEqual(messages[0]["params"]["clientInfo"]["name"], "baton")
+                self.assertTrue(messages[0]["params"]["clientInfo"]["version"])
+                common = {"cwd": str(self.work), "approvalPolicy": "never", "serviceTier": "flex"}
+                self.assertEqual(messages[2]["params"], dict(
+                    common, sandbox="workspace-write" if write else "read-only", model=model,
+                ))
+                self.assertEqual(messages[7]["params"], dict(
+                    common, sandbox="read-only" if write else "workspace-write", model=override,
+                    threadId=self.session, excludeTurns=True,
+                ))
+                for message, call, effort in zip((messages[4], messages[8]), self.calls()[-2:], ("high", "low")):
+                    self.assertEqual(call["argv"], ["app-server", "--example"])
+                    self.assertEqual(call["cwd"], str(self.work))
+                    self.assertEqual(message["params"], {
+                        "threadId": self.session, "effort": effort,
+                        "input": [{"type": "text", "text": call["stdin"], "text_elements": []}],
+                    })
+                self.assertEqual(messages[3]["params"], {
+                    "threadId": self.session, "name": self.calls()[-2]["stdin"].split("\n", 1)[0],
+                })
+                self.assertEqual(self.value("sessions/codex", tag), self.session)
+                self.assertTrue(self.calls()[-1]["stdin"].startswith("baton, continued"))
+                self.assert_no_temporary_files(tag)
+
+    def test_active_writer_fallback_sends_full_log_and_keeps_cursor_rules(self):
+        self.assert_ok(self.send("Original question."))
+        self.assert_ok(self.send("Question from the other seat.", sender="codex", target="claude"))
+        new_session = str(uuid.uuid4())
+        result = self.send("Continue in a new thread.", env={
+            "BATON_FAKE_CODEX_MODE": "active_writer", "BATON_FAKE_NEW_SESSION": new_session,
+        })
+        self.assert_ok(result)
+        self.assertEqual(result.stderr, "baton: codex: codex thread is open elsewhere; continued in a new thread\n")
+        prompt = self.calls()[-1]["stdin"]
+        self.assertTrue(prompt.startswith("[baton #topic] request from claude\n"))
+        for number in range(1, 6):
+            self.assertIn("--- [{}]".format(number), prompt)
+        self.assertNotIn("--- [6]", prompt)
+        self.assertEqual(self.rpc_messages("thread/name/set")[-1]["params"], {
+            "threadId": new_session, "name": prompt.split("\n", 1)[0],
+        })
+        self.assertEqual(self.value("sessions/codex"), new_session)
+        self.assertEqual(self.value("seen/codex"), "5")
+        self.assertEqual(self.value("read/claude"), "6")
+        self.assert_ok(self.send("Next question."))
+        self.assertEqual(self.rpc_messages("thread/resume")[-1]["params"]["threadId"], new_session)
+        prompt = self.calls()[-1]["stdin"]
+        self.assertTrue(prompt.startswith("baton, continued"))
+        for number in range(1, 7):
+            self.assertNotIn("--- [{}]".format(number), prompt)
+        self.assertIn("--- [7]", prompt)
+
+    def test_only_active_writer_error_from_resume_falls_back(self):
+        for mode, method, error in (
+            ("rpc_error", "thread/resume", "Resume denied"),
+            ("rpc_error", "turn/start", "active writer"),
+            ("error", "turn/start", "active writer"),
+        ):
+            with self.subTest(mode=mode, method=method):
+                tag = mode + method.replace("/", "_")
+                self.assert_ok(self.send(tag=tag))
+                before = {path.relative_to(self.state / tag): path.read_bytes()
+                          for path in (self.state / tag).rglob("*") if path.is_file()}
+                self.rpc_record.unlink()
+                result = self.send(tag=tag, env={
+                    "BATON_FAKE_CODEX_MODE": mode, "BATON_FAKE_RPC_ERROR_METHOD": method,
+                    "BATON_FAKE_ERROR": error,
+                })
+                self.assert_failed(result, error)
+                self.assertNotIn("continued in a new thread", result.stderr)
+                self.assertEqual(self.rpc_messages("thread/start"), [])
+                self.assertEqual(before, {path.relative_to(self.state / tag): path.read_bytes()
+                                         for path in (self.state / tag).rglob("*") if path.is_file()})
+
+    def test_fallback_note_is_printed_only_after_a_successful_reply(self):
+        for failure in ({"BATON_FAKE_EXIT": "7"}, {"BATON_FAKE_REPLY": " \n"}):
+            with self.subTest(failure=failure):
+                tag = "failed" + next(iter(failure)).lower()
+                self.assert_ok(self.send(tag=tag))
+                result = self.send(tag=tag, env=dict(failure, BATON_FAKE_CODEX_MODE="active_writer"))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("continued in a new thread", result.stderr)
+                self.assertEqual(self.value("sessions/codex", tag), self.session)
+                self.assertEqual(len(self.entries(tag)), 2)
+
+    def test_unset_optional_fields_are_omitted_on_start_and_resume(self):
+        self.assert_ok(self.send())
+        self.assert_ok(self.send())
+        for method in ("thread/start", "thread/resume"):
+            params = self.rpc_messages(method)[0]["params"]
+            for field in ("model", "serviceTier"):
+                self.assertNotIn(field, params)
+        for message in self.rpc_messages("turn/start"):
+            self.assertNotIn("effort", message["params"])
+
+    def test_other_threads_and_turns_are_ignored(self):
+        for mode, event in (
+            ("foreign_thread", "item/completed"), ("foreign_turn", "item/completed"),
+            ("foreign_thread", "turn/completed"), ("foreign_turn", "turn/completed"),
+            ("foreign_nested_turn", "turn/completed"),
+            ("foreign_thread", "error"), ("foreign_turn", "error"),
+        ):
+            with self.subTest(mode=mode, event=event):
+                tag = mode + event.replace("/", "_")
+                result = self.send(tag=tag, env={
+                    "BATON_FAKE_CODEX_MODE": mode, "BATON_FAKE_FOREIGN_EVENT": event,
+                })
+                self.assert_ok(result)
+                self.assertEqual(self.entries(tag)[1].read_text(encoding="utf-8"), "A canned reply.\n")
+                self.assertEqual(result.stderr, "")
+
+    def test_turn_events_before_start_response_are_replayed(self):
+        self.write_config({"timeout_sec": 1})
+        for mode, error in (("", None), ("retry", None), ("foreign_turn", None),
+                            ("error", "Turn error"), ("failed_turn", "Turn failed")):
+            with self.subTest(mode=mode):
+                tag = mode or "early"
+                result = self.send(tag=tag, env={
+                    "BATON_FAKE_CODEX_MODE": mode, "BATON_FAKE_EARLY_EVENTS": "1",
+                    "BATON_FAKE_FOREIGN_EVENT": "item/completed",
+                })
+                if error:
+                    self.assert_failed(result, error)
+                    self.assert_clean_failure(tag)
+                else:
+                    self.assert_ok(result)
+                    self.assertEqual(self.entries(tag)[1].read_text(encoding="utf-8"), "A canned reply.\n")
+
+    def test_unrelated_notification_with_null_params_is_ignored(self):
+        self.assert_ok(self.send(env={"BATON_FAKE_CODEX_MODE": "unrelated_null_params"}))
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "A canned reply.\n")
+
+    def test_malformed_payloads_are_normal_adapter_failures(self):
+        self.write_config({"timeout_sec": 1})
+        for payload in ("params_null", "params_list", "params_string", "item", "turn",
+                        "error", "message", "rpc_error", "rpc_message", "result", "turn_result"):
+            with self.subTest(payload=payload):
+                result = self.send(tag=payload, env={"BATON_FAKE_MALFORMED": payload})
+                self.assert_failed(result, "invalid JSON-RPC message")
+                self.assert_clean_failure(payload)
+
+    def test_protocol_failures_remove_pending_and_release_lock(self):
+        for mode, expected in (
+            ("failed_turn", "Turn failed"), ("rpc_error", "RPC rejected"), ("error", "Turn error"),
+            ("eof", "EOF before turn/completed"), ("invalid_json", "invalid JSON-RPC message"),
+            ("invalid_utf8", "invalid JSON-RPC message"), ("non_object", "invalid JSON-RPC message"),
+        ):
+            with self.subTest(mode=mode):
+                result = self.send(tag=mode, env={"BATON_FAKE_CODEX_MODE": mode})
+                self.assert_failed(result, expected)
+                self.assertNotIn("continued in a new thread", result.stderr)
+                self.assert_clean_failure(mode)
+        self.assert_failed(self.send(env={
+            "BATON_FAKE_CODEX_MODE": "rpc_error", "BATON_FAKE_ERROR": "active writer",
+        }), "active writer")
+        self.assert_clean_failure()
+
+    def test_reply_selection_retry_and_server_requests(self):
+        for mode in ("retry", "no_phase", "non_final", "server_request"):
+            with self.subTest(mode=mode):
+                result = self.send(tag=mode, env={"BATON_FAKE_CODEX_MODE": mode})
+                self.assert_ok(result)
+                self.assertEqual(self.entries(mode)[1].read_text(encoding="utf-8"), "A canned reply.\n")
+                self.assertEqual(result.stderr, "")
+        for request_id in ("server-initialize", "server-request"):
+            answer = next(message for message in self.rpc_messages() if message.get("id") == request_id)
+            self.assertEqual(answer, {"id": request_id, "error": {"code": -32601, "message": "Method not found"}})
+
+    def test_large_utf8_lines_have_no_fixed_limit(self):
+        body = "A large question: " + "λ" * 100000
+        self.assert_ok(self.send(body, env={"BATON_FAKE_LARGE_REPLY": "150000"}))
+        self.assertIn(body, self.calls()[0]["stdin"])
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "答" * 150000)
+
+    def test_notifications_are_drained_while_writing_a_large_turn(self):
+        self.write_config({"timeout_sec": 3})
+        body = "A large question. " * 30000
+        self.assert_ok(self.send(body, env={"BATON_FAKE_CODEX_MODE": "duplex"}))
+        self.assertIn(body, self.calls()[0]["stdin"])
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "A canned reply.\n")
+
+    def test_server_exit_with_detached_stdout_holder_returns_error_promptly(self):
+        self.write_config({"timeout_sec": 6})
+        for mode, exit_code in (("eof", "0"), ("", "7")):
+            with self.subTest(mode=mode, exit_code=exit_code):
+                count = len(self.calls())
+                start = time.monotonic()
+                try:
+                    result = self.send(env={
+                        "BATON_FAKE_CODEX_MODE": mode, "BATON_FAKE_EXIT": exit_code,
+                        "BATON_FAKE_HELPER": "detached",
+                    })
+                    self.assert_failed(result, "EOF before turn/completed")
+                    self.assertLess(time.monotonic() - start, 3)
+                    self.assert_clean_failure()
+                finally:
+                    for call in self.calls()[count:]:
+                        try:
+                            os.kill(call["helper_pid"], signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+
+    def test_timeout_kills_app_server_and_cleans_pending(self):
+        self.write_config({"timeout_sec": 0.3})
+        start = time.monotonic()
+        result = self.send(env={"BATON_FAKE_CODEX_MODE": "hang", "BATON_FAKE_STDERR": "Waiting diagnostic.\n"})
+        self.assert_failed(result, "timed out after 0.3 seconds")
+        self.assertIn("Waiting diagnostic.", result.stderr)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assert_clean_failure()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self.calls()[0]["pid"], 0)
+
+    def test_timeout_also_bounds_writing_a_large_prompt(self):
+        self.write_config({"timeout_sec": 0.3})
+        result = self.send("Large question. " * 30000, env={
+            "BATON_FAKE_CODEX_MODE": "hang", "BATON_FAKE_HANG_METHOD": "thread/name/set",
+        })
+        self.assert_failed(result, "timed out after 0.3 seconds")
+        self.assert_clean_failure()
+        pid = json.loads(self.rpc_record.read_text(encoding="utf-8").splitlines()[0])["pid"]
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_invalid_sessions_and_empty_replies_are_rejected(self):
+        for session in ("", "  ", "first\nsecond", "first\rsecond"):
+            with self.subTest(session=session):
+                self.assert_failed(self.send(env={"BATON_FAKE_SESSION": session}), "missing or invalid session id")
+                self.assert_clean_failure()
+        self.assert_failed(self.send(env={"BATON_FAKE_NO_SESSION": "1"}), "missing or invalid session id")
+        for reply in ("", " \n\t"):
+            with self.subTest(reply=reply):
+                self.assert_failed(self.send(env={"BATON_FAKE_REPLY": reply}), "empty reply")
+                self.assert_clean_failure()
+
+    def test_error_messages_and_stderr_tail_are_redacted(self):
+        secret = "sk" + "-" + "FAKE" * 12
+        result = self.send(env={
+            "BATON_FAKE_CODEX_MODE": "failed_turn", "BATON_FAKE_ERROR": "Rejected " + secret,
+            "BATON_FAKE_STDERR": "Diagnostic " + secret,
+        })
+        self.assert_failed(result, "Rejected [redacted]")
+        self.assertIn("Diagnostic [redacted]", result.stderr)
+        self.assertNotIn(secret, result.stderr)
+        self.assert_clean_failure()
+
+    def test_invalid_transport_is_a_config_error(self):
+        for transport in ("invalid", "", None, [], 1):
+            with self.subTest(transport=transport):
+                self.write_config({"seats": {"codex": {"transport": transport}}})
+                self.assert_failed(self.send(), "codex transport must be 'app-server' or 'exec'")
+                self.assertFalse(self.state.exists())
+                self.assertEqual(self.calls(), [])
 
 
 class OpenCodeAdapterTests(IsolatedTest):
@@ -1088,6 +1374,7 @@ class ConversationTests(IsolatedTest):
         self.assertEqual(self.value("cwd"), str(self.work))
 
     def test_failed_first_send_does_not_fix_cwd(self):
+        self.write_config({"seats": {"codex": {"transport": "exec"}}})
         other = self.root / "retry directory"
         other.mkdir()
         result = self.send(extra=("--cwd", str(self.work)), env={"BATON_FAKE_EXIT": "7"})
@@ -1122,10 +1409,44 @@ class FanOutTests(IsolatedTest):
     def setUp(self):
         super().setUp()
         self.seats = {
-            "a": {"adapter": "codex", "env": {"BATON_FAKE_REPLY": "Answer from a.\n"}},
+            "a": {"adapter": "codex", "transport": "exec", "env": {"BATON_FAKE_REPLY": "Answer from a.\n"}},
             "b": {"adapter": "claude", "env": {"BATON_FAKE_REPLY": "Answer from b.\n"}},
         }
         self.write_config({"seats": self.seats})
+
+    def test_app_server_fallback_uses_round_snapshot_and_normal_cursors(self):
+        self.seats["a"]["transport"] = "app-server"
+        self.write_config({"seats": self.seats})
+        self.assert_ok(self.send(target="a,b"))
+        new_session = str(uuid.uuid4())
+        self.seats["a"]["env"].update(
+            BATON_FAKE_CODEX_MODE="active_writer", BATON_FAKE_NEW_SESSION=new_session,
+        )
+        self.write_config({"seats": self.seats})
+        result = self.send("Next round.", target=None)
+        self.assert_ok(result)
+        calls = {call["agent"]: call for call in self.calls()[-2:]}
+        self.assertEqual(calls["codex"]["argv"], ["app-server"])
+        self.assertTrue(calls["codex"]["stdin"].startswith("[baton #topic]"))
+        for number in range(1, 5):
+            self.assertIn("--- [{}]".format(number), calls["codex"]["stdin"])
+        for call in calls.values():
+            self.assertNotIn("--- [5]", call["stdin"])
+            self.assertNotIn("--- [6]", call["stdin"])
+        self.assertIn("--- [2]", calls["claude"]["stdin"])
+        self.assertNotIn("--- [3]", calls["claude"]["stdin"])
+        self.assertEqual(self.value("sessions/a"), new_session)
+        self.assertEqual(self.value("seen/a"), "4")
+        self.assertEqual(self.value("seen/b"), "4")
+        self.assertEqual(self.value("read/claude"), "6")
+        self.assertEqual(result.stderr, "baton: a: codex thread is open elsewhere; continued in a new thread\n")
+        self.seats["a"]["env"].pop("BATON_FAKE_CODEX_MODE")
+        self.write_config({"seats": self.seats})
+        self.assert_ok(self.send("Third round.", target=None))
+        call = next(call for call in self.calls()[-2:] if call["agent"] == "codex")
+        self.assertNotIn("--- [5]", call["stdin"])
+        self.assertIn("--- [6]", call["stdin"])
+        self.assertIn("--- [7]", call["stdin"])
 
     def test_order_independent_prompts_and_default_next_round(self):
         self.seats["a"]["env"]["BATON_FAKE_DELAY"] = "0.2"
@@ -1349,7 +1670,49 @@ class FanOutTests(IsolatedTest):
                           for path in self.state.rglob("*") if path.is_file()}, before)
         self.assertFalse((self.state / "topic" / ".lock").exists())
 
+    def test_signal_with_app_server_detached_stdout_holder_returns_promptly(self):
+        self.seats["a"].update(transport="app-server")
+        self.seats["a"]["env"].update(BATON_FAKE_HELPER="detached", BATON_FAKE_DELAY="60")
+        self.seats["b"]["env"]["BATON_FAKE_DELAY"] = "60"
+        self.write_config({"timeout_sec": 8, "seats": self.seats})
+        process = subprocess.Popen(
+            [sys.executable, str(BATON), "send", "--from", "claude", "--to", "a,b",
+             "--tag", "topic", "--body", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(self.work), env=self.environment(), start_new_session=True,
+        )
+        try:
+            process.stdin.write(b"An interrupted question.\n")
+            process.stdin.close()
+            process.stdin = None
+            deadline = time.monotonic() + 5
+            while len(self.calls()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(self.calls()), 2)
+            start = time.monotonic()
+            os.kill(process.pid, signal.SIGINT)
+            stdout, stderr = process.communicate(timeout=3)
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertEqual(process.returncode, 1, stderr.decode("utf-8"))
+            self.assertIn(b"interrupted", stderr)
+            self.assertEqual(stdout, b"")
+            self.assert_clean_failure()
+            for call in self.calls():
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(call["pid"], 0)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=5)
+            for call in self.calls():
+                if "helper_pid" in call:
+                    try:
+                        os.kill(call["helper_pid"], signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
     def test_signals_kill_both_children_and_discard_received_replies(self):
+        self.seats["a"]["transport"] = "app-server"
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             for a_delay in ("60", "0"):
                 with self.subTest(signal=signum, a_delay=a_delay):
@@ -1677,6 +2040,10 @@ class GuardTests(IsolatedTest):
 
 
 class FailureTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.write_config({"seats": {"codex": {"transport": "exec"}}})
+
     def test_failure_removes_pending_entry_releases_lock_and_allows_retry(self):
         for sender, target in (("claude", "codex"), ("codex", "claude")):
             with self.subTest(target=target):
@@ -1748,7 +2115,9 @@ class FailureTests(IsolatedTest):
         self.assert_clean_failure()
 
     def test_timeout_comes_from_config_and_cleans_up_all_adapters(self):
-        self.write_config({"timeout_sec": 0.3, "seats": {"opencode": {"adapter": "opencode"}}})
+        self.write_config({"timeout_sec": 0.3, "seats": {
+            "codex": {"transport": "exec"}, "opencode": {"adapter": "opencode"},
+        }})
         for sender, target in (("claude", "codex"), ("codex", "claude"), ("claude", "opencode")):
             with self.subTest(target=target):
                 start = time.monotonic()
@@ -1763,7 +2132,7 @@ class FailureTests(IsolatedTest):
                     os.kill(self.calls()[-1]["pid"], 0)
 
     def test_detached_grandchild_holding_output_does_not_delay_reply(self):
-        self.write_config({"timeout_sec": 6})
+        self.write_config({"timeout_sec": 6, "seats": {"codex": {"transport": "exec"}}})
         for sender, target in (("claude", "codex"), ("codex", "claude")):
             with self.subTest(target=target):
                 count = len(self.calls())
@@ -1788,7 +2157,7 @@ class FailureTests(IsolatedTest):
         directory = self.state / "topic"
         directory.mkdir(parents=True)
         req = script["Request"](
-            prompt="A question.", session_id=None, cwd=self.work, write=False,
+            prompt="A question.", fresh_prompt="A question.", session_id=None, cwd=self.work, write=False,
             model=None, effort=None, options={}, timeout=5,
             stderr_path=directory / ".stderr.claude.log",
         )
@@ -2059,7 +2428,7 @@ class ConfigAndCommandTests(IsolatedTest):
     def test_seat_options_merge_over_defaults_and_extra_seats_are_added(self):
         model = uuid.uuid4().hex
         self.write_config({"seats": {
-            "claude": {"adapter": "codex", "model": model},
+            "claude": {"adapter": "codex", "transport": "exec", "model": model},
             "codex": {"effort": "high"},
             "reviewer": {"adapter": "claude", "extra_args": ["--verbose"], "env": {"BATON_TEST_ENV": "value"}},
         }})
@@ -2067,7 +2436,7 @@ class ConfigAndCommandTests(IsolatedTest):
         self.assert_ok(result)
         seats = {name: json.loads(options) for name, options in (line.split("  ", 1) for line in result.stdout.splitlines())}
         self.assertEqual(seats, {
-            "claude": {"adapter": "codex", "model": model},
+            "claude": {"adapter": "codex", "transport": "exec", "model": model},
             "codex": {"adapter": "codex", "effort": "high"},
             "reviewer": {"adapter": "claude", "extra_args": ["--verbose"], "env": ["BATON_TEST_ENV"]},
         })
@@ -2233,6 +2602,174 @@ class ConfigAndCommandTests(IsolatedTest):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("Traceback", result.stderr)
         self.assert_ok(self.cli("--help"))
+
+
+class OpenTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.write_config({"seats": {
+            "z_reviewer": {"adapter": "codex"}, "a_reviewer": {"adapter": "codex"},
+        }})
+        self.directory = self.state / "topic"
+        self.sessions = {seat: str(uuid.uuid4()) for seat in ("claude", "codex", "z_reviewer", "a_reviewer")}
+        (self.directory / "sessions").mkdir(parents=True)
+        for seat, session in self.sessions.items():
+            (self.directory / "sessions" / seat).write_text(session + "\n", encoding="utf-8")
+        (self.directory / "cwd").write_text(str(self.work) + "\n", encoding="utf-8")
+
+    def test_default_config_order_and_explicit_seat_use_platform_opener(self):
+        (self.directory / "sessions" / "claude").unlink()
+        script = runpy.run_path(str(BATON))
+        for platform, opener in (("darwin", "open"), ("linux", "xdg-open")):
+            for seat in (None, "a_reviewer"):
+                with self.subTest(platform=platform, seat=seat):
+                    with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                            mock.patch.object(script["sys"], "platform", platform), \
+                            mock.patch.object(script["subprocess"], "run") as launch:
+                        self.assertEqual(script["main"](["open", "#topic"] + ([seat] if seat else [])), 0)
+                    launch.assert_called_once_with(
+                        [opener, "codex://threads/" + self.sessions[seat or "codex"]], check=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+        (self.directory / "sessions" / "codex").unlink()
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.object(script["subprocess"], "run") as launch:
+            self.assertEqual(script["main"](["open", "topic"]), 0)
+        self.assertEqual(launch.call_args[0][0][1], "codex://threads/" + self.sessions["z_reviewer"])
+
+    def test_open_takes_no_lock_and_changes_no_state(self):
+        (self.directory / ".lock").mkdir()
+        (self.directory / ".lock" / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        (self.directory / "read").mkdir()
+        (self.directory / "read" / "claude").write_text("1\n", encoding="utf-8")
+        before = {path: path.read_bytes() for path in self.directory.rglob("*") if path.is_file()}
+        script = runpy.run_path(str(BATON))
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.dict(script["open_tag"].__globals__, {"tag_lock": mock.Mock(side_effect=AssertionError("Locked"))}):
+            self.assertEqual(script["main"](["open", "topic"]), 0)
+        self.assertEqual(before, {path: path.read_bytes() for path in self.directory.rglob("*") if path.is_file()})
+
+    def test_claude_opens_with_a_terminal_in_tag_cwd_by_default_or_explicitly(self):
+        for seat in (None, "claude"):
+            with self.subTest(seat=seat):
+                self.assert_ok(self.cli("open", "#topic", *([seat] if seat else [])))
+                call = self.calls()[-1]
+                self.assertEqual(call["agent"], "claude")
+                self.assertEqual(call["argv"], ["--desktop", "--resume", self.sessions["claude"]])
+                self.assertEqual(call["isatty"], [True, True])
+                self.assertEqual(call["cwd"], str(self.work))
+
+    def test_claude_open_uses_the_same_child_env_as_send(self):
+        self.write_config({"seats": {"claude": {"env": {
+            "BATON_TEST_ENV": "configured", "CLAUDECODE": "seat", "BATON_ACTIVE": "",
+        }}}})
+        self.assert_ok(self.cli("open", "topic", "claude", env={"CLAUDECODE": "parent"}))
+        self.assertEqual(self.calls()[-1]["env"], {
+            "BATON_ACTIVE": "1", "CLAUDECODE": None, "BATON_TEST_ENV": "configured",
+            "DSH_PERMISSION_MODE": None,
+        })
+
+    def test_claude_open_drains_large_output_and_closes_both_terminal_descriptors(self):
+        script = runpy.run_path(str(BATON))
+        terminals = script["pty"].openpty()
+        clock = mock.Mock(monotonic=lambda: time.monotonic() * 30)
+        with mock.patch.dict(os.environ, self.environment({"BATON_FAKE_DESKTOP_OUTPUT": "200000"}), clear=True), \
+                mock.patch.dict(script["open_tag"].__globals__, {"time": clock}), \
+                mock.patch.object(script["pty"], "openpty", return_value=terminals):
+            self.assertEqual(script["main"](["open", "topic", "claude"]), 0)
+        for descriptor in terminals:
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+    def test_no_app_session_is_an_error_without_launching_opener(self):
+        script = runpy.run_path(str(BATON))
+        for path in (self.directory / "sessions").iterdir():
+            path.unlink()
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.object(script["subprocess"], "run") as launch:
+            for args in (["open", "topic"], ["open", "topic", "a_reviewer"],
+                         ["open", "topic", "claude"], ["open", "missing"]):
+                with self.subTest(args=args), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(script["main"](args), 1)
+                    self.assertIn("No app session", stderr.getvalue())
+        launch.assert_not_called()
+        self.assertFalse((self.state / "missing").exists())
+
+    def test_adapter_without_an_app_is_an_error(self):
+        self.write_config({"seats": {"reviewer": {"adapter": "dsh"}}})
+        (self.directory / "sessions" / "reviewer").write_text(self.session, encoding="utf-8")
+        self.assert_failed(self.cli("open", "topic", "reviewer"), "has no app")
+        self.assertEqual(self.calls(), [])
+
+    def test_claude_open_timeout_is_30_seconds_and_kills_the_process_group(self):
+        script = runpy.run_path(str(BATON))
+        terminals = script["pty"].openpty()
+        clock = mock.Mock()
+        clock.monotonic.side_effect = [0] * 6 + [31]
+        try:
+            with mock.patch.dict(os.environ, self.environment({
+                "BATON_FAKE_DELAY": "60", "BATON_FAKE_HELPER": "group",
+            }), clear=True), \
+                    mock.patch.dict(script["open_tag"].__globals__, {"time": clock}), \
+                    mock.patch.object(script["pty"], "openpty", return_value=terminals), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(script["main"](["open", "topic", "claude"]), 1)
+            self.assertIn("timed out", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            call = self.calls()[-1]
+            with self.assertRaises(ProcessLookupError):
+                os.kill(call["pid"], 0)
+            deadline = time.monotonic() + 3
+            with open(call["helper_lock"], "w") as lock:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline, "Helper survived timeout")
+                        time.sleep(0.02)
+        finally:
+            for call in self.calls():
+                for key in ("pid", "helper_pid"):
+                    try:
+                        os.kill(call[key], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        for descriptor in terminals:
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+    def test_claude_open_tolerates_missing_or_inaccessible_process_groups(self):
+        script = runpy.run_path(str(BATON))
+        for error in (ProcessLookupError, PermissionError):
+            with self.subTest(error=error.__name__):
+                with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                        mock.patch.object(script["os"], "killpg", side_effect=error) as killpg:
+                    self.assertEqual(script["main"](["open", "topic", "claude"]), 0)
+                killpg.assert_called_once_with(self.calls()[-1]["pid"], signal.SIGKILL)
+
+    def test_missing_or_failing_opener_is_an_error(self):
+        script = runpy.run_path(str(BATON))
+        for error in (FileNotFoundError("Missing opener"), subprocess.CalledProcessError(1, "opener")):
+            with self.subTest(error=error):
+                with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                        mock.patch.object(script["subprocess"], "run", side_effect=error), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(script["main"](["open", "topic", "codex"]), 1)
+                self.assertIn("Could not open codex thread", stderr.getvalue())
+
+    def test_missing_or_failing_claude_is_an_error(self):
+        script = runpy.run_path(str(BATON))
+        for error in (FileNotFoundError("Missing executable"), subprocess.CalledProcessError(1, "claude")):
+            with self.subTest(error=error):
+                with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                        mock.patch.object(script["subprocess"], "Popen", side_effect=error), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(script["main"](["open", "topic", "claude"]), 1)
+                self.assertIn("Could not open claude session", stderr.getvalue())
+
+        self.assert_failed(self.cli("open", "topic", "claude", env={"BATON_FAKE_EXIT": "1"}),
+                           "non-zero exit status 1")
 
 
 class ViewHTML(HTMLParser):

@@ -57,6 +57,36 @@ is never expanded into stored options.
 Seat names allow ASCII letters, digits, and underscores (`[A-Za-z0-9_]+`).
 `baton seats` displays environment variable names, never their values.
 
+## Codex and Claude apps
+
+Open a headless conversation in its app:
+
+```sh
+baton open review
+baton open review codex
+baton open review claude
+```
+
+Without a seat, `open` chooses the first configured Codex or Claude seat with a
+stored session in the tag. It takes no lock and leaves cursors unchanged.
+Codex uses `open` on macOS or `xdg-open` on Linux with a `codex://threads/…` link.
+Claude runs `claude --desktop --resume SID` in the tag's working directory,
+using a pseudo-terminal and a 30-second timeout. A missing session or opener,
+or an adapter without an app, is an error. New Claude sessions receive `--name`
+with the prompt's first line; resumed sessions keep their title.
+
+Codex seats use `codex app-server` by default. Opening a thread puts it in the
+app's sidebar. If the app holds an active writer, baton continues in a new
+thread with the full tag log and reports the seat name after a successful reply.
+Turns sent from the app are absent from baton's log, and the app applies its own
+permissions to those turns.
+
+Set `"transport": "exec"` on a Codex seat to keep using `codex exec`; its threads
+do not appear in the app. `"app-server"` is the default; other values are errors.
+Both transports use read-only permissions unless `--write` is supplied, and
+support `model`, `effort`, and `service_tier`. `extra_args` follow `app-server`
+when using the default transport.
+
 ## DeepSeek Harness (dsh)
 
 ```sh

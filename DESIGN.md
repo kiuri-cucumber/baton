@@ -41,11 +41,23 @@ baton list                  list tags, entry counts, cwd, sessions per seat
 baton reset TAG [SEAT...]   forget sessions so the next send starts fresh
 baton seats                 list configured seats and their resolved options
 baton view TAG [--out FILE] write a self-contained HTML view of the tag (stage 7)
+baton open TAG [SEAT]       open the seat's conversation in the Codex or Claude app
 ```
 
 - `TAG` may be written with or without a leading `#`. Allowed: `[A-Za-z0-9._-]`,
   not starting with `.`, max 64 chars. (Parent/child tags `a/b` are a later
   round; keep tag validation in one function so it can be widened.)
+- `baton open`: SEAT defaults to the first seat, in `baton seats` order, with
+  adapter codex or claude and a stored session in the tag. Takes no lock. A headless
+  conversation does not reach the app's sidebar until it is opened this way.
+  Errors: no such session in the tag, an adapter without an app, or no opener.
+  - codex: opens `codex://threads/SID` with `open` (macOS) or `xdg-open`.
+  - claude: runs `claude --desktop --resume SID` in the tag's cwd with
+    stdin/stdout on a pseudo-terminal from stdlib `pty`, because the CLI
+    refuses to do this without a terminal; bounded by a 30-second timeout.
+    Its output is drained until it exits. It gets the same child env as other
+    runs (seat `env`, `CLAUDECODE` removed), its own process group, and the
+    timeout kills the group.
 - `--to` omitted: the seat `from` last sent to in this tag. If none, error and
   list the configured seats.
 - `--to` must not include `from`.
@@ -171,14 +183,64 @@ failure (tail 20 lines).
 
 | adapter | new session | continue | session id | read-only | write |
 |---|---|---|---|---|---|
-| codex | `codex exec --json --skip-git-repo-check -o FILE -s read-only -C CWD -` | `codex exec resume SID … -c sandbox_mode="…" -` | first `thread_id` in JSONL | `read-only` | `workspace-write` |
+| codex (default) | `codex app-server`, JSON-RPC over stdio: `thread/start`, `thread/name/set`, `turn/start` | `thread/resume`, `turn/start` | `thread.id` of the start response | `sandbox: read-only` | `sandbox: workspace-write` |
+| codex (`transport: "exec"`) | `codex exec --json --skip-git-repo-check -o FILE -s read-only -C CWD -` | `codex exec resume SID … -c sandbox_mode="…" -` | first `thread_id` in JSONL | `read-only` | `workspace-write` |
 | claude | `claude -p --output-format text --session-id UUID` | `claude -p … -r UUID` | uuid4 made by baton | `--permission-mode dontAsk --disallowedTools "Edit Write NotebookEdit"` | `--permission-mode acceptEdits` |
 | opencode | `opencode run --format json --agent plan --title "[baton #TAG] request from FROM" [-m M]`, prompt on stdin | `… --session SID` (no `--title`) | `sessionID` of the events | `--agent plan` | `--agent build --auto` |
 | openai | POST `{base_url}/chat/completions` via urllib, non-streaming | stateless: full log resent | none | text only | not supported: `--write` is an error |
 | dsh | `dsh --profile headless [--patch P]… --json -`, prompt on stdin | `… --session-id SID …` | `sessionId` of the first `session` event | env `DSH_PERMISSION_MODE=read-only` | env `DSH_PERMISSION_MODE=workspace-write` |
 
-- codex: `model` → `-m`, `effort` → `-c model_reasoning_effort="E"`, seat
-  option `service_tier` → `-c service_tier="…"`.
+- codex, default transport: threads started through `codex app-server` have
+  source `vscode`, so the Codex app can show them; `codex exec` threads have
+  source `exec` and it does not. Seat option `transport`: `"app-server"`
+  (default) or `"exec"`; any other value is a config error.
+  - Handshake: `initialize` with `clientInfo` name `baton`, then the
+    `initialized` notification. One JSON object per line.
+  - New: `thread/start` with `cwd`, `sandbox`, `approvalPolicy: "never"`,
+    `model`, `serviceTier` (from `service_tier`), then `thread/name/set` with
+    the prompt's first line, then `turn/start` with `threadId`, `effort`,
+    `input: [{"type":"text","text":PROMPT,"text_elements":[]}]`.
+  - Continue: `thread/resume` with `threadId`, the same fields and
+    `excludeTurns: true`, then `turn/start`. The sandbox is passed every time.
+  - Reply = `text` of the `item/completed` events with `item.type ==
+    "agentMessage"`: the last one with `phase == "final_answer"`, else the
+    last one. Finish on `turn/completed`; a `turn.status` other than
+    `completed` is a failure carrying `turn.error.message`. An `error`
+    notification with `willRetry: true` is ignored; otherwise it is a failure.
+  - A JSON-RPC error response is a failure with its `message`. Any request
+    from the server (it has both `id` and `method`) is answered with error
+    -32601 so a turn can never hang on it. Other notifications are ignored.
+  - Busy thread: the Codex app keeps a thread it has open, and `thread/resume`
+    then fails with a message containing `active writer`. baton continues in
+    a new thread with `Request.fresh_prompt` (the full-log prompt), stores the
+    new id, and, once that turn has succeeded, prints `baton: SEAT: codex
+    thread is open elsewhere; continued in a new thread` to stderr. No other
+    error falls back.
+  - Pipes are needed here. All pipe I/O goes through one `select` loop on
+    stdin and stdout together, in bytes split on newlines, with a wait of at
+    most 0.1 seconds per pass: stdout is drained into the read buffer while a
+    request is being written, so neither side can block the other. stderr
+    still goes to the temp file. Every pass checks `process.poll()`: once the
+    server has exited, baton reads what is left without blocking and treats
+    the rest as EOF, even if a detached grandchild still holds the pipe. A
+    server killed by a signal or the timeout therefore ends the worker at
+    once. The child is in its own process group; at the end baton closes
+    stdin, waits up to 5 seconds if the turn completed, then `killpg`, as
+    other children. EOF before `turn/completed`, an undecodable line, a
+    malformed message, or the deadline are failures, never tracebacks.
+  - `item/completed`, `turn/completed` and `error` notifications count only
+    when `params.threadId` is this thread and, when `params` gives a turn id
+    (`turnId`, or `turn.id` on `turn/completed`), it is the id from the
+    `turn/start` result. Others are ignored. Events for this thread that
+    arrive before that result are held and replayed once the turn id is known.
+    `params` is validated only after this filter, so a malformed message
+    about something else cannot fail the turn.
+  - Optional fields (`model`, `serviceTier`, `effort`) are omitted when unset,
+    never sent as null.
+  - `extra_args` go after `app-server`.
+- codex, `exec` transport: `model` → `-m`, `effort` →
+  `-c model_reasoning_effort="E"`, seat option `service_tier` →
+  `-c service_tier="…"`.
 - opencode: `model` → `-m`; `effort` → appended as a variant `M#E` (only
   when a model is set; otherwise error "opencode effort needs a model").
   Output is JSON lines. Reply = the `part.text` of all `type:"text"` events
@@ -221,7 +283,8 @@ failure (tail 20 lines).
   approval are rejected (fail closed); write mode is sandboxed to the tag's
   cwd. dsh may resume a session only from the cwd it was created in; baton
   always runs it in the tag's cwd.
-- claude: `model` → `--model`, `effort` → `--effort`. `CLAUDECODE` is removed
+- claude: `model` → `--model`, `effort` → `--effort`; a new session also gets
+  `--name` with the prompt's first line, which becomes its title in the app. `CLAUDECODE` is removed
   from the child env.
 - Every child runs with `cwd` = the tag's cwd and stdin = the prompt (except
   where the CLI takes the message as an argument).

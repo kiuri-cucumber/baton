@@ -39,6 +39,7 @@ Other commands:
 
 - `baton log TAG [N]`: read all entries or the last N.
 - `baton view TAG --open`: write and open a self-contained HTML view of the tag.
+- `baton open TAG [SEAT]`: open a stored conversation in the Codex or Claude app.
 - `baton list`: list tags, working directories, and sessions.
 - `baton reset TAG [SEAT...]`: forget sessions while retaining the log.
 - `baton seats`: inspect configured seats and options.

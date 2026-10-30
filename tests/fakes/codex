@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
-from fake_agent import main
+import sys
+from fake_agent import app_server, main
 
-raise SystemExit(main())
+raise SystemExit(app_server() if sys.argv[1:2] == ["app-server"] else main())

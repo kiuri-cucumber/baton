@@ -13,7 +13,9 @@ import json
 import math
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -47,6 +49,7 @@ class Config:
 @dataclass
 class Request:
     prompt: str
+    fresh_prompt: str
     session_id: Optional[str]
     cwd: Path
     write: bool
@@ -56,6 +59,7 @@ class Request:
     timeout: float
     stderr_path: Path
     children: Optional[ChildProcesses] = None
+    seat: str = ""
 
 
 @dataclass
@@ -218,6 +222,10 @@ def load_config() -> Config:
     for name, options in seats.items():
         if not isinstance(options.get("adapter"), str) or not options["adapter"]:
             raise BatonError("Seat '{}' requires an adapter.".format(name))
+        if options["adapter"] == "codex" and options.get("transport", "app-server") not in (
+            "app-server", "exec",
+        ):
+            raise BatonError("Seat '{}' codex transport must be 'app-server' or 'exec'.".format(name))
         for key in ("model", "effort", "service_tier", "key_env", "agent_read", "agent_write",
                     "profile", "provider"):
             if key in options and (
@@ -314,6 +322,15 @@ def kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+def child_env(options: dict, overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    env.update(options.get("env", {}))
+    env.update(overrides or {})
+    env.pop("CLAUDECODE", None)
+    env["BATON_ACTIVE"] = "1"
+    return env
+
+
 class ChildProcesses:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -335,15 +352,20 @@ class ChildProcesses:
     def wait(self, process: subprocess.Popen, timeout: float) -> None:
         deadline = time.monotonic() + timeout
         while True:
-            with self.lock:
-                self.processes.discard(process)
-                if process.poll() is not None:
-                    return
-                self.processes.add(process)
+            if self.poll(process) is not None:
+                return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(process.args, timeout)
             time.sleep(min(0.05, remaining))
+
+    def poll(self, process: subprocess.Popen) -> Optional[int]:
+        with self.lock:
+            self.processes.discard(process)
+            status = process.poll()
+            if status is None:
+                self.processes.add(process)
+            return status
 
     def stop(self) -> None:
         with self.lock:
@@ -370,11 +392,7 @@ class Adapter:
 
     def execute(self, argv: List[str], req: Request, check: bool = True,
                 env_overrides: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
-        env.update(req.options.get("env", {}))
-        env.update(env_overrides or {})
-        env.pop("CLAUDECODE", None)
-        env["BATON_ACTIVE"] = "1"
+        env = child_env(req.options, env_overrides)
         try:
             with tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as input_file, \
                     tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as output, \
@@ -416,7 +434,243 @@ class Adapter:
 class CodexAdapter(Adapter):
     name = "codex"
 
+    def fail(self, req: Request, message: str) -> AdapterError:
+        error = super().fail(req, message)
+        message, tail = str(error), error.stderr_tail
+        for _, pattern in SECRET_PATTERNS:
+            message = pattern.sub("[redacted]", message)
+            tail = pattern.sub("[redacted]", tail)
+        return AdapterError(message, tail)
+
     def run(self, req: Request) -> Reply:
+        if req.options.get("transport", "app-server") == "app-server":
+            return self.app_server(req)
+        return self.exec(req)
+
+    def app_server(self, req: Request) -> Reply:
+        env = child_env(req.options)
+        deadline = time.monotonic() + req.timeout
+        buffer = bytearray()
+        pending = deque()
+        sequence = 0
+        last_message = final_message = None
+        completed = False
+        eof = False
+        session_id, turn_id = req.session_id, None
+        fallback = False
+
+        def object_value(value):
+            if not isinstance(value, dict):
+                raise AdapterError("invalid JSON-RPC message")
+            return value
+
+        def error_message(value, default):
+            text = object_value(value).get("message", "")
+            if not isinstance(text, str):
+                raise AdapterError("invalid JSON-RPC message")
+            return text or default
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise subprocess.TimeoutExpired(process.args, req.timeout)
+            return seconds
+
+        def io_step(data=None):
+            nonlocal eof
+            seconds = min(0.1, remaining())
+            status = req.children.poll(process) if req.children else process.poll()
+            if status is not None:
+                while True:
+                    try:
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                eof = True
+            if eof:
+                if data:
+                    raise AdapterError("EOF before turn/completed")
+                return data
+            readable, writable, _ = select.select(
+                [process.stdout], [process.stdin] if data else [], [], seconds,
+            )
+            if readable:
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if chunk:
+                    buffer.extend(chunk)
+                else:
+                    eof = True
+            if writable:
+                try:
+                    data = data[os.write(process.stdin.fileno(), data):]
+                except BlockingIOError:
+                    pass
+            return data
+
+        def send(message):
+            data = memoryview((json.dumps(message) + "\n").encode("utf-8"))
+            while data:
+                data = io_step(data)
+
+        def receive():
+            nonlocal last_message, final_message, completed
+            while True:
+                remaining()
+                if turn_id is not None and pending:
+                    message = pending.popleft()
+                else:
+                    end = buffer.find(b"\n")
+                    if end < 0:
+                        if eof:
+                            raise AdapterError("EOF before turn/completed")
+                        io_step()
+                        continue
+                    line = bytes(buffer[:end])
+                    del buffer[:end + 1]
+                    try:
+                        message = json.loads(line.decode("utf-8"))
+                    except (ValueError, UnicodeError):
+                        raise AdapterError("invalid JSON-RPC message") from None
+                    object_value(message)
+                if "id" in message and "method" in message:
+                    send({"id": message["id"], "error": {
+                        "code": -32601, "message": "Method not found",
+                    }})
+                    continue
+                method = message.get("method")
+                if method not in ("item/completed", "turn/completed", "error"):
+                    return message
+                params = message.get("params", {})
+                if isinstance(params, dict) and params.get("threadId") != session_id:
+                    return message
+                if turn_id is None:
+                    pending.append(message)
+                    return message
+                if isinstance(params, dict):
+                    if "turnId" in params and params["turnId"] != turn_id:
+                        return message
+                    turn = params.get("turn")
+                    if method == "turn/completed" and isinstance(turn, dict) \
+                            and "id" in turn and turn["id"] != turn_id:
+                        return message
+                params = object_value(params)
+                if method == "error" and not params.get("willRetry", False):
+                    raise AdapterError(error_message(params.get("error"), "error notification"))
+                if method == "item/completed":
+                    item = object_value(params.get("item"))
+                    if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                        last_message = item["text"]
+                        if item.get("phase") == "final_answer":
+                            final_message = last_message
+                elif method == "turn/completed":
+                    turn = object_value(params.get("turn"))
+                    if turn.get("status") != "completed":
+                        raise AdapterError(error_message(turn.get("error") or {}, "turn failed"))
+                    completed = True
+                return message
+
+        def request(method, params):
+            nonlocal sequence
+            sequence += 1
+            send({"id": sequence, "method": method, "params": params})
+            while True:
+                message = receive()
+                if message.get("id") == sequence and "method" not in message:
+                    return message
+
+        def result(response):
+            if "error" in response:
+                raise AdapterError(error_message(response["error"], "JSON-RPC error"))
+            return object_value(response.get("result"))
+
+        process = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as errors:
+                try:
+                    start = req.children.start if req.children else subprocess.Popen
+                    process = start(
+                        ["codex", "app-server"] + req.options.get("extra_args", []),
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                        cwd=str(req.cwd), env=env, start_new_session=True, bufsize=0,
+                    )
+                    os.set_blocking(process.stdin.fileno(), False)
+                    os.set_blocking(process.stdout.fileno(), False)
+                    result(request("initialize", {"clientInfo": {"name": "baton", "version": "1"}}))
+                    send({"method": "initialized"})
+                    params = {
+                        "cwd": str(req.cwd), "sandbox": "workspace-write" if req.write else "read-only",
+                        "approvalPolicy": "never",
+                    }
+                    params.update({key: value for key, value in (
+                        ("model", req.model), ("serviceTier", req.options.get("service_tier")),
+                    ) if value is not None})
+                    prompt = req.prompt
+                    if session_id:
+                        response = request("thread/resume", dict(params, threadId=session_id, excludeTurns=True))
+                        if "error" in response and "active writer" in error_message(response["error"], "JSON-RPC error"):
+                            session_id, prompt = None, req.fresh_prompt
+                            fallback = True
+                        else:
+                            result(response)
+                    if session_id is None:
+                        thread = object_value(result(request("thread/start", params)).get("thread"))
+                        session_id = thread.get("id")
+                        if not isinstance(session_id, str) or not session_id.strip() \
+                                or "\n" in session_id or "\r" in session_id:
+                            raise AdapterError("missing or invalid session id")
+                        result(request("thread/name/set", {"threadId": session_id, "name": prompt.split("\n", 1)[0]}))
+                    params = {
+                        "threadId": session_id,
+                        "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                    }
+                    if req.effort is not None:
+                        params["effort"] = req.effort
+                    turn = object_value(result(request("turn/start", params)).get("turn"))
+                    turn_id = turn.get("id")
+                    if not isinstance(turn_id, str) or not turn_id.strip():
+                        raise AdapterError("missing or invalid turn id")
+                    while not completed:
+                        receive()
+                    reply = Reply(final_message if final_message is not None else last_message or "", session_id)
+                finally:
+                    if process is not None:
+                        try:
+                            process.stdin.close()
+                        except OSError:
+                            pass
+                        try:
+                            if completed:
+                                if req.children:
+                                    req.children.wait(process, 5)
+                                else:
+                                    process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        finally:
+                            if req.children:
+                                req.children.discard(process)
+                            kill_group(process)
+                            process.wait()
+                            process.stdout.close()
+                    errors.seek(0)
+                    atomic_write(req.stderr_path, errors.read())
+            if fallback and reply.text.strip():
+                print("baton: {}: codex thread is open elsewhere; continued in a new thread"
+                      .format(req.seat or self.name), file=sys.stderr)
+            return reply
+        except subprocess.TimeoutExpired:
+            raise self.fail(req, "timed out after {} seconds".format(req.timeout)) from None
+        except KeyboardInterrupt:
+            raise self.fail(req, "interrupted") from None
+        except OSError as error:
+            raise self.fail(req, "could not run: {}".format(error)) from None
+        except AdapterError as error:
+            raise self.fail(req, str(error)) from None
+
+    def exec(self, req: Request) -> Reply:
         with tempfile.TemporaryDirectory(prefix=".codex-", dir=str(req.stderr_path.parent)) as work:
             output = Path(work) / "reply.txt"
             argv = ["codex", "exec"]
@@ -456,6 +710,8 @@ class ClaudeAdapter(Adapter):
         session_id = req.session_id or str(uuid.uuid4())
         argv = ["claude", "-p", "--output-format", "text"]
         argv += ["-r" if req.session_id else "--session-id", session_id]
+        if not req.session_id:
+            argv += ["--name", req.prompt.split("\n", 1)[0]]
         if req.write:
             argv += ["--permission-mode", "acceptEdits"]
         else:
@@ -839,11 +1095,13 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> int:
             seen = read_number(directory / "seen" / target) if continued else 0
             jobs.append((adapter, Request(
                 prompt=make_prompt(tag, sender, cwd, entries, continued, seen, args.write, target),
+                fresh_prompt=make_prompt(tag, sender, cwd, entries, False, 0, args.write, target),
                 session_id=session_id, cwd=cwd, write=args.write,
                 model=args.model if args.model is not None else options.get("model"),
                 effort=args.effort if args.effort is not None else options.get("effort"),
                 options=options, timeout=config.timeout_sec,
                 stderr_path=directory / (".stderr.{}.log".format(target)),
+                seat=target,
             )))
         pending = directory / "msgs" / request.filename()
         responses = []
@@ -1092,6 +1350,58 @@ def view_tag(args: argparse.Namespace, home: Path) -> None:
             print("baton: warning: could not open view: {}".format(error), file=sys.stderr)
 
 
+def open_tag(args: argparse.Namespace, home: Path, config: Config) -> None:
+    tag = validate_tag(args.tag)
+    if args.seat:
+        require_seat(validate_seat(args.seat), config)
+        if config.seats[args.seat]["adapter"] not in ("codex", "claude"):
+            raise BatonError("Adapter '{}' has no app.".format(config.seats[args.seat]["adapter"]))
+    for seat, options in config.seats.items():
+        if options["adapter"] in ("codex", "claude") and (args.seat is None or seat == args.seat):
+            session_id = read_value(home / tag / "sessions" / seat)
+            if session_id:
+                if options["adapter"] == "claude":
+                    cwd = read_value(home / tag / "cwd")
+                    if not cwd:
+                        raise BatonError("No working directory for #{}.".format(tag))
+                    try:
+                        master, slave = pty.openpty()
+                        try:
+                            argv = ["claude", "--desktop", "--resume", session_id]
+                            process = subprocess.Popen(
+                                argv, stdin=slave, stdout=slave, stderr=subprocess.DEVNULL,
+                                cwd=cwd, env=child_env(options), start_new_session=True,
+                            )
+                            try:
+                                deadline = time.monotonic() + 30
+                                while process.poll() is None:
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        raise subprocess.TimeoutExpired(argv, 30)
+                                    readable, _, _ = select.select([master], [], [], min(0.1, remaining))
+                                    if readable:
+                                        os.read(master, 65536)
+                                if process.returncode != 0:
+                                    raise subprocess.CalledProcessError(process.returncode, argv)
+                            finally:
+                                kill_group(process)
+                                process.wait()
+                        finally:
+                            os.close(slave)
+                            os.close(master)
+                    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                        raise BatonError("Could not open claude session: {}".format(error)) from None
+                    return
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                try:
+                    subprocess.run([opener, "codex://threads/" + session_id], check=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    raise BatonError("Could not open codex thread: {}".format(error)) from None
+                return
+    raise BatonError("No app session in #{}{}.".format(tag, " for " + args.seat if args.seat else ""))
+
+
 def list_tags(home: Path, config: Config) -> None:
     if not home.is_dir():
         return
@@ -1155,6 +1465,9 @@ def make_parser() -> argparse.ArgumentParser:
     command.add_argument("tag")
     command.add_argument("--out", metavar="FILE")
     command.add_argument("--open", action="store_true")
+    command = commands.add_parser("open", help="open a conversation in the Codex or Claude app")
+    command.add_argument("tag")
+    command.add_argument("seat", nargs="?")
     commands.add_parser("list", help="list tags and sessions")
     command = commands.add_parser("reset", help="forget sessions, retaining the log")
     command.add_argument("tag")
@@ -1174,6 +1487,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             log_tag(args, home)
         elif args.command == "view":
             view_tag(args, home)
+        elif args.command == "open":
+            open_tag(args, home, config)
         elif args.command == "list":
             list_tags(home, config)
         elif args.command == "reset":

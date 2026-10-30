@@ -55,6 +55,34 @@ Codexの`service_tier`も設定できます。
 参加者名にはASCIIの英字、数字、アンダースコアを使えます（`[A-Za-z0-9_]+`）。
 `baton seats`は環境変数の名前だけを表示し、値は表示しません。
 
+## CodexとClaudeのアプリ
+
+コマンド経由で作った会話を、対応するアプリで開けます。
+
+```sh
+baton open review
+baton open review codex
+baton open review claude
+```
+
+参加者を省略すると、そのタグに会話IDを保存しているCodexまたはClaudeの参加者を、設定順で最初に選びます。
+ロックは取らず、読み取り位置も変えません。Codexでは`codex://threads/…`のリンクを、
+macOSでは`open`、Linuxでは`xdg-open`で開きます。
+Claudeではタグの作業ディレクトリで`claude --desktop --resume SID`を実行します。
+擬似端末を使い、30秒でタイムアウトします。会話IDや起動コマンドが見つからない場合や、
+アプリに対応していない接続方法を指定した場合はエラーになります。
+Claudeの新しい会話には、プロンプトの先頭行を`--name`で渡して名前を付けます。再開時には名前を変えません。
+
+Codexの参加者は、標準で`codex app-server`を使います。スレッドを開くと、アプリのサイドバーに表示されます。
+アプリがスレッドへの書き込みを保持している場合、batonはタグの記録全体を渡して新しいスレッドで会話を続け、
+応答に成功してから参加者名を添えて通知します。
+アプリから送ったやり取りはbatonの記録には残りません。そのやり取りの権限は、アプリ自身の設定に従います。
+
+従来の`codex exec`を使うには、参加者に`"transport": "exec"`を設定してください。
+この形式のスレッドはアプリに表示されません。標準値は`"app-server"`で、それ以外の値はエラーになります。
+どちらも`--write`を指定しなければ読み取り専用で、`model`、`effort`、`service_tier`に対応します。
+標準の接続方法では、`extra_args`を`app-server`の後に追加します。
+
 ## DeepSeek Harness（dsh）
 
 ```sh
