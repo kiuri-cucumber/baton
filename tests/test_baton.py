@@ -2,13 +2,16 @@ import fcntl
 import io
 import html
 from html.parser import HTMLParser
+from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -3003,6 +3006,643 @@ class ViewTests(IsolatedTest):
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(script["main"](["view", "topic"]), 0)
         launch.assert_not_called()
+
+
+class ServeTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.write_config({"seats": {"codex": {"transport": "exec"}}})
+        environment = mock.patch.dict(os.environ, self.environment(), clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.script = runpy.run_path(str(BATON))
+        self.server = self.script["WebScreen"](
+            self.state, self.script["load_config"](), port=0,
+            allow_hosts=["private.example.ts.net", "proxy.example:8443"], cwd=self.work,
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02})
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.server.stop_children()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def request(self, path, data=None, method=None, token=True, headers=None, raw=None):
+        body = json.dumps(data).encode("utf-8") if data is not None else raw
+        request_headers = {}
+        if token:
+            request_headers["Authorization"] = "Bearer " + self.server.token
+        if body is not None:
+            request_headers["Content-Type"] = "application/json"
+        request_headers.update(headers or {})
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            try:
+                connection.request(method or ("POST" if body is not None else "GET"), path,
+                                   body=body, headers=request_headers)
+            except BrokenPipeError:
+                pass
+            response = connection.getresponse()
+            content = response.read().decode("utf-8")
+            result = json.loads(content) if response.getheader("Content-Type").startswith("application/json") and content else content
+            return response.status, result, dict(response.getheaders())
+        finally:
+            connection.close()
+
+    def submit(self, **overrides):
+        data = dict(tag="topic", to=["codex"], body="A question. 日本語\n", write=False)
+        data.update(overrides)
+        return self.request("/api/send", data)
+
+    def raw_request(self, request):
+        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=1) as connection:
+            connection.sendall(request)
+            response = HTTPResponse(connection)
+            response.begin()
+            content = response.read()
+            self.assertTrue(response.getheader("Content-Type").startswith("application/json"))
+            return response.status, json.loads(content)
+
+    def finished(self, tag="topic"):
+        with self.server.send_lock:
+            worker = self.server.sends[self.server.send_info(tag)[0]["id"]]["worker"]
+        worker.join(timeout=8)
+        self.assertFalse(worker.is_alive(), "Send did not finish")
+        status, data, _ = self.request("/api/tag/" + tag)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["running"])
+        return data
+
+    def wait_calls(self, count):
+        deadline = time.monotonic() + 5
+        while len(self.calls()) < count:
+            self.assertLess(time.monotonic(), deadline, "Fake agent did not start")
+            time.sleep(0.01)
+        return self.calls()
+
+    def test_token_required_on_every_api_route_and_root_contains_no_data(self):
+        paths = [("GET", "/api/state"), ("GET", "/api/tag/topic"),
+                 ("POST", "/api/send"), ("GET", "/api/missing"),
+                 ("POST", "/api/state"), ("DELETE", "/api/tag/topic"), ("HEAD", "/api/state")]
+        for method, path in paths:
+            for headers in ({}, {"Authorization": "Bearer wrong"}):
+                with self.subTest(method=method, path=path, headers=headers):
+                    self.assertEqual(self.request(path, method=method, token=False, headers=headers)[0], 401)
+        status, page, headers = self.request("/", token=False)
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.server.token, page)
+        self.assertNotIn(str(self.work), page)
+        self.assertIn(self.script["COLOR_CSS"], page)
+        self.assertIn("localStorage", page)
+        self.assertNotIn("sessionStorage", page)
+        self.assertIn("textContent", page)
+        self.assertNotIn("innerHTML", page)
+        panel = page.split('<section id="panel">', 1)[1].split('</main>', 1)[0]
+        self.assertIn('id="notice"', panel)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(headers["Content-Security-Policy"],
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.assertEqual(self.request("/api/missing")[0], 404)
+
+    def test_host_and_origin_checks_include_allow_hosts_and_real_port(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        for host in ("attacker.invalid", "127.0.0.1:1", "localhost", "private.example.ts.net.attacker.invalid"):
+            self.assertEqual(self.request("/api/state", headers={"Host": host})[0], 403)
+            self.assertEqual(self.request("/", headers={"Host": host})[0], 403)
+        for host in ("localhost:" + str(self.server.server_port), "private.example.ts.net", "proxy.example:8443"):
+            self.assertEqual(self.request("/api/state", headers={"Host": host})[0], 200)
+        for origin in ("null", "https://attacker.invalid", "http://localhost:1", "http://[broken",
+                       "https://private.example.ts.net/path"):
+            self.assertEqual(self.request("/api/send", {}, headers={"Origin": origin})[0], 403)
+        for origin in ("http://127.0.0.1:" + str(self.server.server_port), "https://private.example.ts.net",
+                       "https://proxy.example:8443"):
+            self.assertEqual(self.request("/api/send", {}, headers={"Origin": origin})[0], 400)
+
+    def test_content_type_size_and_json_are_checked_before_sending(self):
+        for content_type in ("text/plain", "application/x-www-form-urlencoded"):
+            self.assertEqual(self.request("/api/send", {}, headers={"Content-Type": content_type})[0], 415)
+        self.assertEqual(self.request("/api/send", method="POST")[0], 415)
+        self.assertEqual(self.request("/api/send", method="POST", raw=b"",
+                                     headers={"Content-Length": str(1024 * 1024 + 1)})[0], 413)
+        for raw in (b"{", b"\xff", b"[]", b"null"):
+            self.assertEqual(self.request("/api/send", raw=raw)[0], 400)
+        self.assertEqual(self.request("/api/send", {}, headers={"Content-Type": "application/json; charset=utf-8"})[0], 400)
+        self.assertEqual(self.calls(), [])
+
+    def test_non_send_post_returns_404_without_reading_a_body(self):
+        for path in ("/", "/api/state", "/api/tag/topic", "/api/missing"):
+            for content_type, length in (("text/plain", 999999999), ("application/json", 16)):
+                with self.subTest(path=path, content_type=content_type):
+                    request = ("POST {} HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\n"
+                               "Content-Type: {}\r\nContent-Length: {}\r\n\r\n").format(
+                                   path, self.server.server_port, self.server.token, content_type, length)
+                    started = time.monotonic()
+                    self.assertEqual(self.raw_request(request.encode("ascii"))[0], 404)
+                    self.assertLess(time.monotonic() - started, 1)
+
+    def test_missing_duplicate_hosts_and_absolute_form_targets(self):
+        host = "localhost:{}".format(self.server.server_port)
+        for hosts in ("", "Host: " + host + "\r\nHost: " + host + "\r\n"):
+            request = "GET /api/state HTTP/1.1\r\n{}Authorization: Bearer {}\r\n\r\n".format(hosts, self.server.token)
+            self.assertEqual(self.raw_request(request.encode("ascii"))[0], 403)
+        for authority in (host, "attacker.invalid"):
+            request = "GET http://{}/api/state HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n".format(
+                authority, host, self.server.token)
+            self.assertEqual(self.raw_request(request.encode("ascii"))[0], 400)
+
+    def test_http_parser_errors_are_json(self):
+        for request, expected in ((b"GET /api/state HTTP/2.0\r\n\r\n", 505),
+                                  (b"GET /api/state HTTP/1.1\r\nX-Long: " + b"x" * 70000 + b"\r\n\r\n", 431)):
+            with self.subTest(status=expected):
+                status, data = self.raw_request(request)
+                self.assertEqual(status, expected)
+                self.assertIn("error", data)
+
+    def test_long_integer_is_rejected_at_parse_time_and_fast(self):
+        body = b'{"body":' + b"9" * (900 * 1024) + b'}'
+        started = time.monotonic()
+        with mock.patch.object(self.script["json"], "loads", wraps=json.loads) as loads:
+            self.assertEqual(self.request("/api/send", raw=body)[0], 400)
+        self.assertLess(time.monotonic() - started, 1)
+        parsed = next(call for call in loads.call_args_list if call.args[0] == body)
+        integer = parsed.kwargs["parse_int"]
+        self.assertEqual(integer("9" * 32), int("9" * 32))
+        self.assertEqual(integer("-" + "9" * 32), -int("9" * 32))
+        for value in ("9" * 33, "-" + "9" * 33):
+            with self.assertRaises(ValueError):
+                integer(value)
+        self.assertEqual(self.calls(), [])
+
+    def test_slow_drip_headers_and_body_have_a_whole_request_deadline(self):
+        self.server.request_timeout = 0.3
+        for phase in ("headers", "body"):
+            with self.subTest(phase=phase), \
+                    socket.create_connection(("127.0.0.1", self.server.server_port), timeout=1) as connection:
+                request = ("POST /api/send HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\n"
+                           "Content-Type: application/json\r\nContent-Length: 1000\r\n").format(
+                               self.server.server_port, self.server.token)
+                connection.sendall(request.encode("ascii") + (b"X-Slow: " if phase == "headers" else b"\r\n"))
+                stopped = threading.Event()
+
+                def drip():
+                    while not stopped.wait(0.03):
+                        try:
+                            connection.sendall(b" ")
+                        except OSError:
+                            return
+
+                feeder = threading.Thread(target=drip)
+                feeder.start()
+                started = time.monotonic()
+                try:
+                    response = HTTPResponse(connection)
+                    response.begin()
+                    self.assertEqual(response.status, 408)
+                    self.assertIn("error", json.loads(response.read()))
+                    self.assertLess(time.monotonic() - started, 0.9)
+                finally:
+                    stopped.set()
+                    feeder.join(timeout=2)
+        self.assertEqual(self.calls(), [])
+
+    def test_socket_timeout_is_not_reported_as_a_state_error(self):
+        handler = self.script["WebHandler"].__new__(self.script["WebHandler"])
+        handler.server = self.server
+        handler.command, handler.path = "POST", "/api/send"
+        handler.headers = handler.MessageClass()
+        for name, value in (("Host", "localhost:" + str(self.server.server_port)),
+                            ("Authorization", "Bearer " + self.server.token),
+                            ("Content-Type", "application/json"), ("Content-Length", "1")):
+            handler.headers[name] = value
+        handler.rfile = mock.Mock(read=mock.Mock(side_effect=socket.timeout("Timed out")))
+        handler.respond = mock.Mock()
+        handler.handle_route()
+        handler.respond.assert_not_called()
+
+    def test_concurrency_limit_closes_excess_connection_and_releases_slots(self):
+        entered = threading.Event()
+        release = threading.Event()
+        count_lock = threading.Lock()
+        count = 0
+        original = self.script["WebHandler"].handle_route
+
+        def blocked(handler):
+            nonlocal count
+            with count_lock:
+                count += 1
+                if count == 32:
+                    entered.set()
+            release.wait(timeout=5)
+            original(handler)
+
+        connections = []
+        try:
+            with mock.patch.object(self.script["WebHandler"], "do_GET", blocked):
+                for _ in range(32):
+                    connection = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=2)
+                    connection.sendall(("GET / HTTP/1.1\r\nHost: localhost:{}\r\n\r\n".format(
+                        self.server.server_port)).encode("ascii"))
+                    connections.append(connection)
+                self.assertTrue(entered.wait(timeout=3), "32 requests did not start")
+                with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=1) as extra:
+                    try:
+                        self.assertEqual(extra.recv(1), b"")
+                    except ConnectionResetError:
+                        pass
+                with count_lock:
+                    self.assertEqual(count, 32)
+                release.set()
+                for connection in connections:
+                    response = HTTPResponse(connection)
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    response.read()
+        finally:
+            release.set()
+            for connection in connections:
+                connection.close()
+        self.assertEqual(self.request("/api/state")[0], 200)
+
+    def test_bad_cwd_variants_return_json_400(self):
+        plain_file = self.root / "plain-file"
+        plain_file.write_text("x", encoding="utf-8")
+        loop = self.root / "loop"
+        loop.symlink_to(loop.name)
+        for cwd in ("~baton_missing_" + uuid.uuid4().hex, "\udc80", "bad\npath", "bad\rpath",
+                    "bad\x00path", str(plain_file), str(loop), "missing", "", 1):
+            with self.subTest(cwd=repr(cwd)):
+                status, data, headers = self.submit(cwd=cwd)
+                self.assertEqual(status, 400)
+                self.assertIsInstance(data["error"], str)
+                self.assertTrue(headers["Content-Type"].startswith("application/json"))
+        error = self.script["WebError"](400, "Invalid cwd: \udc80")
+        with mock.patch.object(self.server, "start_send", side_effect=error):
+            status, data, _ = self.submit()
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"], "Invalid cwd: ?")
+        self.assertEqual(self.calls(), [])
+
+    def test_unreadable_tag_does_not_hide_other_tags(self):
+        self.assertEqual(self.submit()[0], 202)
+        self.finished()
+        messages = self.state / "broken" / "msgs"
+        messages.mkdir(parents=True)
+        (messages / "0001-me-codex.md").write_bytes(b"\xff")
+        is_dir = Path.is_dir
+
+        def unreadable(path):
+            if path == messages:
+                raise PermissionError("Tag cannot be read")
+            return is_dir(path)
+
+        for check in (is_dir, unreadable):
+            with self.subTest(check=check.__name__), mock.patch.object(Path, "is_dir", check):
+                status, data, _ = self.request("/api/state")
+                self.assertEqual(status, 200)
+                tags = {tag["name"]: tag for tag in data["tags"]}
+                self.assertEqual(tags["topic"]["count"], 2)
+                self.assertIn("error", tags["broken"])
+        self.assertEqual(self.request("/api/tag/broken")[0], 400)
+
+    def test_entries_are_cached_until_messages_directory_changes(self):
+        self.assertEqual(self.submit()[0], 202)
+        self.finished()
+        with mock.patch.dict(self.server.entries.__func__.__globals__, {
+            "load_entries": mock.Mock(side_effect=AssertionError("Unchanged messages were re-read")),
+        }):
+            self.assertEqual(self.request("/api/state")[0], 200)
+            self.assertEqual(len(self.request("/api/tag/topic")[1]["entries"]), 2)
+        (self.state / "topic" / "msgs" / "0003-me-codex.md").write_text("Next", encoding="utf-8")
+        self.assertEqual(self.request("/api/state")[1]["tags"][0]["count"], 3)
+
+    def test_stale_lock_reports_pid_status_and_path(self):
+        lock = self.state / "topic" / ".lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text("2147483647\n", encoding="ascii")
+        status, data, _ = self.submit()
+        self.assertEqual(status, 409)
+        self.assertIn("pid 2147483647 is dead", data["error"])
+        self.assertIn(str(lock), data["error"])
+        self.assertTrue(lock.is_dir())
+        self.assertEqual(self.calls(), [])
+
+    def test_invalid_tags_and_after_return_400(self):
+        for tag in ("../outside", ".hidden", "a/b", "bad tag", "a" * 65, ""):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.submit(tag=tag)[0], 400)
+                encoded = self.script["urllib"].parse.quote(tag, safe="")
+                self.assertEqual(self.request("/api/tag/" + encoded)[0], 400)
+        for after in ("", "-1", "x", "1&after=2"):
+            self.assertEqual(self.request("/api/tag/topic?after=" + after)[0], 400)
+        self.assertEqual(self.calls(), [])
+
+    def test_send_validation_and_write_requires_one_target(self):
+        for overrides in (dict(to=[]), dict(to="codex"), dict(to=[1]), dict(to=["missing"]),
+                          dict(to=["codex", "codex"]), dict(to=["me"]), dict(body=" "), dict(body=1),
+                          dict(body="\ud800"), dict(write="yes"), dict(write=True, to=["codex", "claude"]),
+                          dict(force=True), dict(cwd="missing"), dict(cwd=1), dict(cwd="bad\x00path")):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.submit(**overrides)[0], 400)
+        self.assertEqual(self.calls(), [])
+
+    def test_me_is_reserved_and_requires_the_serve_child_guard(self):
+        self.assert_failed(self.send(sender="me"), "Unknown seat 'me'")
+        self.assert_failed(self.send(target="me"), "reserved")
+        self.write_config({"seats": {"me": {"adapter": "claude"}}})
+        self.assert_failed(self.cli("seats"), "reserved")
+        self.write_config({"seats": {"codex": {"transport": "exec"}}})
+        for value in ("", "1"):
+            self.assert_failed(self.send(sender="me", env={"BATON_SERVE_CHILD": "1", "BATON_ACTIVE": value}),
+                               "Recursion guard")
+        self.assertNotIn("BATON_ACTIVE", os.environ)
+        injected = {"BATON_SERVE_CHILD": "1"}
+        with mock.patch.dict(os.environ, injected):
+            child = self.script["child_env"]({"env": injected})
+        for name in injected:
+            self.assertNotIn(name, child)
+
+    def test_serve_child_guard_is_set_and_removed_before_agents_run(self):
+        with mock.patch.object(self.script["subprocess"], "Popen", wraps=subprocess.Popen) as launch:
+            self.assertEqual(self.submit()[0], 202)
+            self.finished()
+        child = launch.call_args.kwargs
+        self.assertEqual(child["env"]["BATON_SERVE_CHILD"], "1")
+        call = self.calls()[0]
+        self.assertEqual(call["serve_env"], {})
+
+    def test_fake_agent_send_end_to_end_and_me_in_log_list_and_view(self):
+        status, accepted, _ = self.submit(tag="#topic")
+        self.assertEqual(status, 202)
+        data = self.finished()
+        self.assertEqual(data["sends"][0]["id"], accepted["id"])
+        self.assertEqual(data["sends"][0]["error"], "")
+        self.assertEqual([entry["sender"] for entry in data["entries"]], ["me", "codex"])
+        call = self.calls()[0]
+        self.assertIn("[baton #topic] request from me", call["stdin"])
+        self.assertIn("being consulted through baton by me", call["stdin"])
+        self.assertEqual(call["env"]["BATON_ACTIVE"], "1")
+        self.assertEqual(call["cwd"], str(self.work))
+        self.assertEqual(self.value("seen/codex"), "1")
+        for folder in ("seen", "read", "last_to", "sessions"):
+            self.assertFalse((self.state / "topic" / folder / "me").exists())
+        self.assertEqual(data["last_targets"], ["codex"])
+        self.assertNotIn("BATON_ACTIVE", os.environ)
+        self.assertEqual(self.request("/api/state")[1]["tags"][0]["count"], 2)
+        for args in (("log", "topic"), ("list",), ("view", "topic")):
+            result = self.cli(*args)
+            self.assert_ok(result)
+            if args[0] == "log":
+                self.assertIn("me → codex", result.stdout)
+        self.assertIn("me", (self.state / "topic" / "view.html").read_text(encoding="utf-8"))
+        self.assertEqual(self.submit(tag="-valid")[0], 202)
+        self.assertEqual(self.finished("-valid")["sends"][0]["error"], "")
+
+    def test_fan_out_running_targets_conflict_and_shared_round_grouping(self):
+        os.environ["BATON_FAKE_DELAY"] = "0.5"
+        self.assertEqual(self.submit(to=["codex", "claude"])[0], 202)
+        self.assertEqual(self.submit()[0], 409)
+        self.wait_calls(2)
+        data = self.request("/api/tag/topic")[1]
+        self.assertEqual(data["running"][0]["to"], ["codex", "claude"])
+        self.assertEqual(len(data["entries"]), 1)
+        self.assertTrue(self.request("/api/state")[1]["tags"][0]["running"])
+        data = self.finished()
+        self.assertEqual(data["rounds"], [{"request": 1, "replies": [2, 3]}])
+        self.assertEqual(data["last_targets"], ["codex", "claude"])
+        document = self.script["render_view"]("topic", self.state / "topic")
+        self.assertEqual(len(ViewHTML(document).by_class("replies")), 1)
+        self.assertEqual(data["colors"]["me"], 0)
+        self.assertEqual(data["colors"]["codex"], 1)
+
+    def test_new_tag_cwd_default_override_and_existing_tag_rejection(self):
+        alternate = self.root / "alternate"
+        alternate.mkdir()
+        self.assertEqual(self.submit(cwd=str(alternate), write=True)[0], 202)
+        self.finished()
+        self.assertEqual(self.calls()[0]["cwd"], str(alternate))
+        self.assertIn("workspace-write", self.calls()[0]["argv"])
+        self.assertEqual(self.submit(cwd=str(self.work))[0], 400)
+        self.assertEqual(self.submit()[0], 202)
+        self.assertEqual(len(self.finished()["sends"]), 2)
+        self.assertEqual(self.calls()[-1]["cwd"], str(alternate))
+        self.assertEqual(self.submit(tag="default")[0], 202)
+        self.finished("default")
+        self.assertEqual(self.calls()[-1]["cwd"], str(self.work))
+
+    def test_failed_first_send_keeps_cwd_for_retry_without_a_phantom_tag(self):
+        alternate = self.root / "alternate"
+        alternate.mkdir()
+        os.environ["BATON_FAKE_EXIT"] = "7"
+        self.assertEqual(self.submit(cwd=str(alternate))[0], 202)
+        data = self.finished()
+        self.assertEqual(data["cwd"], str(alternate))
+        self.assertEqual(data["sends"][0]["cwd"], str(alternate))
+        self.assertFalse(data["exists"])
+        self.assert_clean_failure()
+        self.assertEqual(self.request("/api/state")[1]["tags"], [])
+        del os.environ["BATON_FAKE_EXIT"]
+        self.assertEqual(self.submit()[0], 202)
+        self.assertEqual(self.finished()["cwd"], str(alternate))
+        self.assertEqual([call["cwd"] for call in self.calls()], [str(alternate)] * 2)
+        self.assertEqual(self.value("cwd"), str(alternate))
+        self.assertEqual([tag["name"] for tag in self.request("/api/state")[1]["tags"]], ["topic"])
+
+    def test_stderr_tail_and_secret_guard_failures_are_surfaced(self):
+        os.environ.update(BATON_FAKE_EXIT="7", BATON_FAKE_STDERR="Fake failure detail.\n")
+        self.assertEqual(self.submit()[0], 202)
+        data = self.finished()
+        self.assertIn("Fake failure detail.", data["sends"][0]["error"])
+        self.assertEqual(data["entries"], [])
+        self.assert_clean_failure()
+        secret = "sk" + "-" + "FAKE" + uuid.uuid4().hex
+        self.assertEqual(self.submit(body=secret)[0], 202)
+        data = self.finished()
+        self.assertIn("Secret guard", data["sends"][0]["error"])
+        self.assertNotIn(secret, data["sends"][0]["error"])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_after_and_hostile_text_are_returned_verbatim_as_json(self):
+        hostile = '<script>alert("x" & \'y\')</script>\n```\n' + "x" * 2000 + '\n```\n日本語'
+        os.environ["BATON_FAKE_REPLY"] = hostile
+        self.assertEqual(self.submit(body=hostile)[0], 202)
+        data = self.finished()
+        self.assertEqual([entry["text"] for entry in data["entries"]], [hostile, hostile])
+        status, data, headers = self.request("/api/tag/topic?after=1")
+        self.assertEqual(status, 200)
+        self.assertEqual([entry["number"] for entry in data["entries"]], [2])
+        self.assertEqual(data["entries"][0]["text"], hostile)
+        self.assertTrue(headers["Content-Type"].startswith("application/json"))
+        self.assertEqual(self.request("/api/tag/topic?after=2")[1]["entries"], [])
+
+    def test_token_is_only_in_memory_and_never_in_child_env_or_argv(self):
+        self.assertEqual(len(bytes.fromhex(self.server.token)), 32)
+        with mock.patch.object(self.script["subprocess"], "Popen", wraps=subprocess.Popen) as launch:
+            self.assertEqual(self.submit()[0], 202)
+            self.finished()
+        self.assertNotIn(self.server.token, json.dumps(launch.call_args.kwargs["env"]))
+        self.assertNotIn(self.server.token, json.dumps(launch.call_args.args[0]))
+        self.assertNotIn(self.server.token, json.dumps(self.calls()))
+        self.assertFalse((self.state / ".serve-token").exists())
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(self.server.token.encode("ascii"), path.read_bytes(), str(path))
+
+    def test_restart_rejects_old_token(self):
+        old_token, port = self.server.token, self.server.server_port
+        self.stop_server()
+        self.server = self.script["WebScreen"](self.state, self.script["load_config"](), port=port, cwd=self.work)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02})
+        self.thread.start()
+        self.assertNotEqual(old_token, self.server.token)
+        self.assertEqual(self.request("/api/state", headers={"Authorization": "Bearer " + old_token})[0], 401)
+        self.assertEqual(self.request("/api/state")[0], 200)
+
+    def test_shutdown_stops_every_send_and_agent_and_removes_pending_requests(self):
+        os.environ["BATON_FAKE_DELAY"] = "60"
+        handlers = {signum: signal.getsignal(signum) for signum in self.script["INTERRUPT_SIGNALS"]}
+        try:
+            for signum in handlers:
+                signal.signal(signum, signal.SIG_IGN)
+            self.assertEqual(self.submit(to=["codex", "claude"])[0], 202)
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+        calls = self.wait_calls(2)
+        started = time.monotonic()
+        self.server.stop_children()
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertFalse(self.server.send_info("topic")[0]["running"])
+        self.assert_clean_failure()
+        for call in calls:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(call["pid"], 0)
+
+    def test_shutdown_sigkills_a_child_ignoring_sigterm_after_the_grace_period(self):
+        ready = self.root / "ready"
+        child = self.root / "stubborn.py"
+        child.write_text(
+            "import os, signal, sys, time\nfrom pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+            "sys.stdin.buffer.read()\ntime.sleep(60)\n", encoding="utf-8")
+        launch = subprocess.Popen
+
+        def stubborn(argv, **kwargs):
+            return launch([sys.executable, str(child), str(ready)], **kwargs)
+
+        self.assertEqual(self.server.shutdown_grace, 5)
+        self.server.shutdown_grace = 0.2
+        with mock.patch.object(self.script["subprocess"], "Popen", side_effect=stubborn):
+            self.assertEqual(self.submit()[0], 202)
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "Stubborn child did not start")
+            time.sleep(0.01)
+        signals = []
+        killpg = os.killpg
+
+        def record_signal(pid, signum):
+            signals.append((pid, signum, time.monotonic()))
+            killpg(pid, signum)
+
+        item = next(iter(self.server.sends.values()))
+        with mock.patch.object(self.script["os"], "killpg", side_effect=record_signal):
+            stopper = threading.Thread(target=self.server.stop_children)
+            stopper.start()
+            try:
+                stopper.join(timeout=2)
+                self.assertFalse(stopper.is_alive(), "Shutdown did not escalate after the grace period")
+            finally:
+                if stopper.is_alive():
+                    killpg(item["process"].pid, signal.SIGKILL)
+                    stopper.join(timeout=3)
+        self.assertEqual([item[1] for item in signals], [signal.SIGTERM, signal.SIGKILL])
+        self.assertGreaterEqual(signals[1][2] - signals[0][2], self.server.shutdown_grace)
+        self.assertEqual(item["process"].returncode, -signal.SIGKILL)
+        self.assertFalse(item["worker"].is_alive())
+
+    def test_child_does_not_inherit_ignored_signals_before_python_startup(self):
+        launch = subprocess.Popen
+
+        def delayed(argv, **kwargs):
+            code = ("import runpy, sys, time; time.sleep(0.5); sys.argv = sys.argv[1:]; "
+                    "runpy.run_path(sys.argv[0], run_name='__main__')")
+            return launch([argv[0], "-c", code] + argv[1:], **kwargs)
+
+        handler = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with mock.patch.object(self.script["subprocess"], "Popen", side_effect=delayed):
+                self.assertEqual(self.submit()[0], 202)
+        finally:
+            signal.signal(signal.SIGTERM, handler)
+        started = time.monotonic()
+        try:
+            self.server.stop_children()
+            self.assertLess(time.monotonic() - started, 1)
+            item = next(iter(self.server.sends.values()))
+            self.assertEqual(item["process"].returncode, -signal.SIGTERM)
+            self.assertEqual(self.calls(), [])
+        finally:
+            for call in self.calls():
+                try:
+                    os.killpg(call["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_cli_recursion_guard_port_in_use_and_invalid_options_are_normal_errors(self):
+        for value in ("", "1"):
+            self.assert_failed(self.cli("serve", "--port", "0", env={"BATON_ACTIVE": value}), "Recursion guard")
+        self.assert_failed(self.cli("serve", "--port", str(self.server.server_port)), "Address already in use")
+        for args in (("--port", "-1"), ("--port", "65536"), ("--allow-host", "https://example.invalid"),
+                     ("--allow-host", "[broken")):
+            result = self.cli("serve", *args)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_start_line_is_flushed_and_signals_stop_children_cleanly(self):
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=signum):
+                process = subprocess.Popen([sys.executable, str(BATON), "serve", "--port", "0"],
+                                           cwd=str(self.work), env=self.environment({"BATON_FAKE_DELAY": "60"}),
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0], "Start line was not flushed")
+                    line = process.stdout.readline().decode("utf-8").strip()
+                    self.assertIn("http://127.0.0.1:", line)
+                    url = self.script["urllib"].parse.urlsplit(line.split()[-1])
+                    token = url.fragment.removeprefix("t=")
+                    self.assertEqual(len(bytes.fromhex(token)), 32)
+                    self.assertNotEqual(token, self.server.token)
+                    connection = HTTPConnection("127.0.0.1", url.port, timeout=5)
+                    count = len(self.calls())
+                    connection.request("POST", "/api/send", json.dumps(dict(tag="signal", to=["codex"], body="Wait.")),
+                                       {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 202)
+                    response.read()
+                    connection.close()
+                    call = self.wait_calls(count + 1)[-1]
+                    process.send_signal(signum)
+                    stdout, stderr = process.communicate(timeout=8)
+                    self.assertEqual(process.returncode, 0, stderr.decode("utf-8"))
+                    self.assertNotIn(b"Traceback", stderr)
+                    self.assert_clean_failure("signal")
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(call["pid"], 0)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.communicate(timeout=8)
+
+    def test_serve_open_option_is_removed(self):
+        self.assert_failed(self.cli("serve", "--open"), "unrecognized arguments: --open")
 
 
 class InstallerTests(IsolatedTest):

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import html
 from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import secrets
 import signal
 import socket
 import subprocess
@@ -122,6 +124,8 @@ def validate_tag(value: str) -> str:
 
 
 def validate_seat(value: str) -> str:
+    if value == "me":
+        raise BatonError("Seat name 'me' is reserved for the web screen.")
     if not SEAT_PATTERN.fullmatch(value):
         raise BatonError("Invalid seat name; use ASCII letters, digits or '_'.")
     return value
@@ -175,20 +179,7 @@ def tag_lock(directory: Path) -> Iterator[None]:
         try:
             lock.mkdir(mode=0o700)
         except FileExistsError:
-            pid = read_value(lock / "pid")
-            status = "unknown pid"
-            if pid.isascii() and pid.isdigit() and 0 < int(pid) <= 2147483647:
-                try:
-                    os.kill(int(pid), 0)
-                    status = "pid {} is alive".format(pid)
-                except ProcessLookupError:
-                    status = "pid {} is dead".format(pid)
-                except PermissionError:
-                    status = "pid {} is alive".format(pid)
-            raise BatonError(
-                "#{} is locked by another send or reset ({}). If it has stopped, remove {}."
-                .format(directory.name, status, lock)
-            ) from None
+            raise BatonError(lock_diagnosis(directory)) from None
         acquired = True
         (lock / "pid").write_text(str(os.getpid()) + "\n", encoding="utf-8")
         yield
@@ -196,6 +187,22 @@ def tag_lock(directory: Path) -> Iterator[None]:
         if acquired:
             (lock / "pid").unlink(missing_ok=True)
             lock.rmdir()
+
+
+def lock_diagnosis(directory: Path) -> str:
+    lock = directory / ".lock"
+    pid = read_value(lock / "pid")
+    status = "unknown pid"
+    if pid.isascii() and pid.isdigit() and len(pid) <= 10 and 0 < int(pid) <= 2147483647:
+        try:
+            os.kill(int(pid), 0)
+            status = "pid {} is alive".format(pid)
+        except ProcessLookupError:
+            status = "pid {} is dead".format(pid)
+        except PermissionError:
+            status = "pid {} is alive".format(pid)
+    return "#{} is locked by another send or reset ({}). If it has stopped, remove {}.".format(
+        directory.name, status, lock)
 
 
 def load_config() -> Config:
@@ -322,11 +329,17 @@ def kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+def default_child_signals() -> None:
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, signal.SIG_DFL)
+
+
 def child_env(options: dict, overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ)
     env.update(options.get("env", {}))
     env.update(overrides or {})
     env.pop("CLAUDECODE", None)
+    env.pop("BATON_SERVE_CHILD", None)
     env["BATON_ACTIVE"] = "1"
     return env
 
@@ -925,11 +938,39 @@ def load_entries(directory: Path) -> List[Entry]:
             continue
         number, route = int(match[1]), match[2]
         sender, targets = route.split("-", 1)
-        entries.append(Entry(number, sender, targets.split("+"), read_text(path)))
+        try:
+            text = read_text(path)
+        except FileNotFoundError:
+            continue
+        entries.append(Entry(number, sender, targets.split("+"), text))
     entries.sort(key=lambda entry: entry.number)
     if len({entry.number for entry in entries}) != len(entries):
         raise BatonError("Duplicate entry numbers in #{}.".format(directory.name))
     return entries
+
+
+def entry_rounds(entries: List[Entry]) -> Iterator[tuple]:
+    index = 0
+    while index < len(entries):
+        request = entries[index]
+        index += 1
+        replies = []
+        if len(request.targets) > 1:
+            remaining = set(request.targets)
+            while index < len(entries):
+                reply = entries[index]
+                if reply.sender not in remaining or reply.targets != [request.sender]:
+                    break
+                replies.append(reply)
+                remaining.remove(reply.sender)
+                index += 1
+        yield request, replies
+
+
+def seat_colors(entries: List[Entry], extra=()) -> dict:
+    seats = dict.fromkeys(seat for entry in entries for seat in [entry.sender] + entry.targets)
+    seats.update(dict.fromkeys(seat for seat in extra if seat not in seats))
+    return {seat: index % 6 for index, seat in enumerate(seats)}
 
 
 def make_prompt(
@@ -1035,12 +1076,17 @@ def run_targets(jobs: list) -> list:
     return results
 
 
+def serve_sender() -> bool:
+    return os.environ.get("BATON_SERVE_CHILD") == "1"
+
+
 def send(args: argparse.Namespace, home: Path, config: Config) -> int:
     if "BATON_ACTIVE" in os.environ:
         raise BatonError("Recursion guard: baton send is disabled when BATON_ACTIVE is set.")
     tag = validate_tag(args.tag)
-    sender = validate_seat(args.sender)
-    require_seat(sender, config)
+    sender = args.sender
+    if not (sender == "me" and serve_sender()):
+        require_seat(sender if sender == "me" else validate_seat(sender), config)
     directory = home / tag
     targets = [target for group in args.targets for target in group] if args.targets else None
     if targets is None:
@@ -1081,8 +1127,8 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> int:
         if saved_cwd and args.cwd and Path(args.cwd).expanduser().resolve() != cwd:
             print("baton: #{} keeps its original working directory: {}".format(tag, cwd), file=sys.stderr)
         entries = load_entries(directory)
-        read = read_number(directory / "read" / sender)
-        unread = [entry for entry in entries if entry.number > read]
+        read = read_number(directory / "read" / sender) if sender != "me" else 0
+        unread = [entry for entry in entries if entry.number > read] if sender != "me" else []
         number = entries[-1].number + 1 if entries else 1
         request = Entry(number, sender, targets, content)
         entries.append(request)
@@ -1145,10 +1191,11 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> int:
                     updates.append((directory / "cwd", str(cwd) + "\n"))
                 for target, reply, response in responses:
                     updates.append((directory / "seen" / target, str(request.number) + "\n"))
-                updates += [
-                    (directory / "last_to" / sender, ",".join(targets) + "\n"),
-                    (directory / "read" / sender, str(responses[-1][2].number) + "\n"),
-                ]
+                if sender != "me":
+                    updates += [
+                        (directory / "last_to" / sender, ",".join(targets) + "\n"),
+                        (directory / "read" / sender, str(responses[-1][2].number) + "\n"),
+                    ]
             for path, value in updates:
                 try:
                     if value is None:
@@ -1204,6 +1251,24 @@ def log_tag(args: argparse.Namespace, home: Path) -> None:
         sys.stdout.write(entry.formatted())
 
 
+COLOR_CSS = """:root {
+  color-scheme: light dark;
+  --bg: #f5f6f7; --surface: #ffffff; --text: #26313b; --muted: #626e7a;
+  --line: #dce2e7; --code: #edf0f3;
+  --seat-0: #3f6684; --seat-1: #875b35; --seat-2: #705c91;
+  --seat-3: #307266; --seat-4: #95596f; --seat-5: #687332;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171c22; --surface: #20272f; --text: #e0e6ec; --muted: #a8b3bf;
+    --line: #35414d; --code: #161c23;
+    --seat-0: #8ebbdc; --seat-1: #d5ac83; --seat-2: #bba4e0;
+    --seat-3: #86c7b8; --seat-4: #dfa3b8; --seat-5: #b9c784;
+  }
+}
+"""
+
+
 VIEW_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
@@ -1211,21 +1276,7 @@ VIEW_TEMPLATE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>baton · #{tag}</title>
 <style>
-:root {{
-  color-scheme: light dark;
-  --bg: #f5f6f7; --surface: #ffffff; --text: #26313b; --muted: #626e7a;
-  --line: #dce2e7; --code: #edf0f3;
-  --seat-0: #3f6684; --seat-1: #875b35; --seat-2: #705c91;
-  --seat-3: #307266; --seat-4: #95596f; --seat-5: #687332;
-}}
-@media (prefers-color-scheme: dark) {{
-  :root {{
-    --bg: #171c22; --surface: #20272f; --text: #e0e6ec; --muted: #a8b3bf;
-    --line: #35414d; --code: #161c23;
-    --seat-0: #8ebbdc; --seat-1: #d5ac83; --seat-2: #bba4e0;
-    --seat-3: #86c7b8; --seat-4: #dfa3b8; --seat-5: #b9c784;
-  }}
-}}
+{colors}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; padding: 32px 20px; background: var(--bg); color: var(--text);
   font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
@@ -1278,13 +1329,11 @@ pre {{ max-width: 100%; margin: 12px 0; padding: 14px; overflow-x: auto;
 
 def render_view(tag: str, directory: Path) -> str:
     entries = load_entries(directory)
-    seats = dict.fromkeys(seat for entry in entries for seat in [entry.sender] + entry.targets)
     sessions = {
         path.name: read_value(path) for path in sorted((directory / "sessions").glob("*"))
         if path.is_file() and SEAT_PATTERN.fullmatch(path.name)
     }
-    seats.update(dict.fromkeys(seat for seat in sessions if seat not in seats))
-    colors = {seat: index % 6 for index, seat in enumerate(seats)}
+    colors = seat_colors(entries, sessions)
 
     def escape(value) -> str:
         return html.escape(str(value), quote=True)
@@ -1306,29 +1355,17 @@ def render_view(tag: str, directory: Path) -> str:
                  "".join(chip(target) for target in entry.targets), text)
 
     cards = []
-    index = 0
-    while index < len(entries):
-        request = entries[index]
+    for request, replies in entry_rounds(entries):
         cards.append(card(request))
-        index += 1
-        if len(request.targets) > 1:
-            remaining = set(request.targets)
-            replies = []
-            while index < len(entries):
-                reply = entries[index]
-                if reply.sender not in remaining or reply.targets != [request.sender]:
-                    break
-                replies.append(card(reply))
-                remaining.remove(reply.sender)
-                index += 1
-            if replies:
-                cards.append('<div class="replies">{}</div>'.format("".join(replies)))
+        if replies:
+            cards.append('<div class="replies">{}</div>'.format("".join(card(reply) for reply in replies)))
     return VIEW_TEMPLATE.format(
+        colors=COLOR_CSS,
         tag=escape(tag), cwd=escape(read_value(directory / "cwd")), count=escape(len(entries)),
         generated=escape(time.strftime("%Y-%m-%d %H:%M:%S %Z")),
         seats="".join('<div>{} <span class="session">{}</span></div>'.format(
             chip(seat), escape(sessions.get(seat) or "No session")
-        ) for seat in seats),
+        ) for seat in colors),
         entries="".join(cards) or '<p class="meta">No entries yet.</p>',
     )
 
@@ -1342,12 +1379,744 @@ def view_tag(args: argparse.Namespace, home: Path) -> None:
     atomic_write(output, render_view(tag, directory).encode("utf-8"))
     print(output)
     if args.open:
-        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        open_browser(str(output), "view")
+
+
+def open_browser(target: str, label: str) -> None:
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        subprocess.run([opener, target], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print("baton: warning: could not open {}: {}".format(label, error), file=sys.stderr)
+
+
+WEB_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>baton</title><style>
+/* palette */
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font: 16px/1.7 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+button { padding: 6px 12px; cursor: pointer; }
+button:hover { background: var(--code); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--muted); outline-offset: 2px; }
+input, textarea { min-width: 0; width: 100%; padding: 8px 10px; }
+input[type=checkbox] { width: auto; }
+#app { display: grid; grid-template-columns: 248px minmax(0, 1fr); height: 100%; }
+aside { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); padding: 20px 16px; }
+h1, h2 { margin: 0; font-size: 1.1rem; font-weight: 600; overflow-wrap: anywhere; }
+.muted, .meta { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.notice, .error { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
+.notice:empty, .error:empty { display: none; }
+#list-notice { display: none; }
+#tags { overflow-y: auto; min-height: 0; flex: 1; margin: 20px 0; }
+.tag { display: block; width: 100%; text-align: left; margin-bottom: 6px; overflow-wrap: anywhere; }
+.tag[aria-current=true] { border-color: var(--muted); }
+.tag .meta { display: block; }
+.running-dot { display: inline-block; width: 9px; height: 9px; margin-right: 8px;
+  border-radius: 50%; background: #16865b; animation: pulse 1.2s ease-in-out infinite; }
+.running-dot[hidden] { display: none; }
+@keyframes pulse { 50% { opacity: .3; transform: scale(.8); } }
+@media (prefers-reduced-motion: reduce) { .running-dot { animation: none; } }
+#new-conversation { width: min(480px, calc(100% - 24px)); color: var(--text);
+  padding: 16px 24px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+#new-conversation::backdrop { background: #0006; }
+#new-tag { padding: 12px 0; }
+#new-tag label { display: block; font-size: .8rem; margin-bottom: 4px; }
+#new-tag input { margin-bottom: 8px; }
+#panel { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; }
+#heading { display: flex; gap: 12px; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--line); }
+#heading > div { min-width: 0; }
+#cwd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#back { display: none; }
+#timeline { min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 24px; overflow-anchor: none; }
+#timeline > div, #composer > div { max-width: 1100px; margin: 0 auto; min-width: 0; }
+.entry { min-width: 0; margin: 0 0 16px; padding: 20px; border: 1px solid var(--line);
+  border-left: 2px solid var(--seat, var(--line)); border-radius: 6px; background: var(--surface); }
+.entry header { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+  font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre { max-width: 100%; overflow-x: auto; white-space: pre; margin: 12px 0; padding: 14px;
+  background: var(--code); border-radius: 4px;
+  font: .875rem/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.replies { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; margin-bottom: 16px; }
+.replies .entry { margin-bottom: 0; }
+#composer { padding: 12px 24px 16px; border-top: 1px solid var(--line); background: var(--surface); }
+#chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.chip { border-left: 2px solid var(--seat, var(--line)); font-size: .8rem; padding: 4px 10px; overflow-wrap: anywhere; max-width: 100%; }
+.chip[aria-pressed=true] { border-top-color: var(--muted); border-right-color: var(--muted); border-bottom-color: var(--muted); }
+textarea { display: block; height: 88px; min-height: 56px; max-height: 22vh; resize: vertical; line-height: 1.6; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; font-size: .8rem; }
+.actions label { display: flex; align-items: center; gap: 6px; }
+#send { margin-left: auto; }
+.error { max-height: 100px; overflow-y: auto; margin-top: 8px; }
+@media (max-width: 767px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  aside { border: 0; }
+  #list-notice:not(:empty) { display: block; }
+  #panel { display: none; }
+  .conversation-open aside { display: none; }
+  .conversation-open #panel { display: grid; }
+  #back { display: block; flex-shrink: 0; }
+  #heading { padding: 12px; }
+  #timeline { padding: 16px 12px; }
+  .entry { padding: 16px; }
+  .replies { grid-template-columns: minmax(0, 1fr); }
+  #composer { padding: 10px 12px 12px; }
+  textarea { height: auto; min-height: calc(3.2em + 18px); max-height: 40vh; max-height: 40dvh; resize: none; }
+  #shortcut { display: none; }
+  .actions { flex-wrap: nowrap; }
+}
+</style></head><body><main id="app">
+<aside><h1>baton</h1><div class="muted" data-i18n="conversations"></div>
+<div id="list-notice" class="notice" role="status"></div><nav id="tags" aria-label="Conversations"></nav>
+<button id="start-new" type="button" data-i18n="newTag"></button></aside>
+<section id="panel"><header id="heading"><button id="back" type="button" data-i18n="back"></button>
+<div><h2><span id="running-dot" class="running-dot" hidden></span><span id="title">baton</span></h2>
+<div id="cwd" class="meta"></div></div></header>
+<section id="timeline" aria-label="Conversation"><div id="entries"></div></section>
+<footer><form id="composer"><div><div id="notice" class="notice" role="status"></div>
+<div id="chips" role="group" aria-label="Recipients"></div>
+<label for="body" class="muted" data-i18n="message"></label><textarea id="body" rows="2"></textarea>
+<div class="actions"><label><input id="write" type="checkbox"><span data-i18n="write"></span></label>
+<span id="shortcut" class="muted" data-i18n="shortcut"></span><button id="send" data-i18n="send" disabled></button></div>
+<div id="error" class="error" role="alert" aria-live="polite"></div></div></form>
+</footer></section></main>
+<dialog id="new-conversation">
+<form id="new-tag"><label for="tag-name" data-i18n="newTag"></label>
+<input id="tag-name" maxlength="65" autocomplete="off" required>
+<label for="new-cwd" data-i18n="cwdOptional"></label><input id="new-cwd" autocomplete="off">
+<button data-i18n="create"></button><button id="cancel-new" type="button" data-i18n="cancel"></button>
+<div id="new-error" class="error" role="alert"></div></form>
+</dialog><script>
+'use strict';
+const ja = navigator.language.toLowerCase().startsWith('ja');
+const strings = {
+  conversations: ['Conversations', '会話'], newTag: ['New tag', '新しいタグ'],
+  cwdOptional: ['Working directory (optional)', '作業ディレクトリ（任意）'], create: ['Create', '作成'],
+  cancel: ['Cancel', 'キャンセル'],
+  back: ['Back', '戻る'], message: ['Message', 'メッセージ'], write: ['Allow file changes', 'ファイルの変更を許可'],
+  shortcut: ['⌘ / Ctrl + Enter to send', '⌘ / Ctrl + Enterで送信'], send: ['Send', '送信'],
+  working: ['Working…', '応答を待っています…'], entries: ['entries', '件'],
+  choose: ['Choose a tag or start a conversation.', 'タグを選ぶか、新しい会話を始めてください。'],
+  empty: ['No entries yet.', 'まだメッセージはありません。'],
+  token: ['Open the token link printed by baton serve.', 'baton serveに表示されたトークン付きリンクを開いてください。'],
+  invalidTag: ['Use 1–64 letters, digits, dots, underscores or hyphens; do not start with a dot.',
+    'タグは英数字と . _ - の1〜64文字で入力してください。先頭に . は使えません。'],
+  target: ['Choose at least one recipient.', '宛先を選んでください。'],
+  emptyBody: ['Write a message.', 'メッセージを入力してください。'],
+  oneTarget: ['File changes require exactly one recipient.', 'ファイルの変更を許可する場合は、宛先を1つにしてください。']
+};
+const t = key => strings[key][ja ? 1 : 0];
+document.documentElement.lang = ja ? 'ja' : 'en';
+document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+const $ = id => document.getElementById(id);
+$('tags').setAttribute('aria-label', t('conversations'));
+$('timeline').setAttribute('aria-label', ja ? '会話の記録' : 'Conversation');
+$('chips').setAttribute('aria-label', ja ? '宛先' : 'Recipients');
+let token = localStorage.getItem('baton-token');
+let current = null, seats = [], tags = [], polling = false, tagSignature = '', chipSignature = '';
+const conversations = new Map(), drafts = new Map();
+function readToken() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (!fragment.has('t')) return;
+  const nextToken = fragment.get('t');
+  if (nextToken !== token) for (const d of drafts.values()) d.pending = null;
+  token = nextToken; localStorage.setItem('baton-token', token);
+  history.replaceState(null, '', location.pathname + location.search);
+  for (const d of drafts.values()) if (d.error === t('token')) { d.error = ''; d.localError = false; }
+  showComposer();
+  refresh();
+}
+window.addEventListener('hashchange', readToken);
+function node(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function draft(tag = current) {
+  if (!drafts.has(tag)) drafts.set(tag, {body: '', targets: null, write: false, error: '', pending: null,
+    sentBody: '', lastResult: null, localError: false});
+  return drafts.get(tag);
+}
+function showNotice(text) { $('notice').textContent = $('list-notice').textContent = text; }
+async function api(path, data) {
+  const usedToken = token;
+  const response = await fetch(path, {method: data === undefined ? 'GET' : 'POST',
+    headers: {Authorization: 'Bearer ' + token, ...(data === undefined ? {} : {'Content-Type': 'application/json'})},
+    ...(data === undefined ? {} : {body: JSON.stringify(data)})});
+  const result = await response.json();
+  if (response.status === 401 && token === usedToken) {
+    token = null; localStorage.removeItem('baton-token');
+    for (const d of drafts.values()) d.pending = null;
+    showNotice(t('token')); showComposer();
+  }
+  if (!response.ok) throw new Error(response.status === 401 ? t('token') : result.error);
+  return result;
+}
+function showTags() {
+  const list = [...tags];
+  const signature = JSON.stringify([current, list]);
+  if (signature === tagSignature) return;
+  tagSignature = signature;
+  $('tags').replaceChildren(...list.map(tag => {
+    const button = node('button', 'tag', '#' + tag.name);
+    if (tag.running) {
+      const dot = node('span', 'running-dot'); dot.setAttribute('aria-label', t('working')); button.prepend(dot);
+    }
+    button.type = 'button'; button.setAttribute('aria-current', String(tag.name === current));
+    let meta = tag.count + ' ' + t('entries');
+    if (tag.last_time) meta += ' · ' + new Date(tag.last_time * 1000).toLocaleDateString();
+    button.append(node('span', 'meta', meta)); button.onclick = () => openTag(tag.name);
+    if (tag.error) button.append(node('span', 'error', tag.error));
+    return button;
+  }));
+}
+function showComposer() {
+  const d = current ? draft() : {body: '', targets: [], write: false, error: ''};
+  if (d.targets !== null) d.targets = d.targets.filter(name => seats.some(seat => seat.name === name));
+  if ($('body').value !== d.body) $('body').value = d.body;
+  $('write').checked = d.write;
+  $('body').disabled = $('write').disabled = !current;
+  const signature = JSON.stringify([current, seats, d.targets, conversations.get(current)?.colors]);
+  if (signature !== chipSignature) {
+    chipSignature = signature;
+    $('chips').replaceChildren(...seats.map(seat => {
+      const button = node('button', 'chip', seat.name);
+      const color = conversations.get(current)?.colors[seat.name];
+      if (color !== undefined) button.style.setProperty('--seat', 'var(--seat-' + color + ')');
+      button.type = 'button'; button.disabled = !current;
+      button.setAttribute('aria-pressed', String((d.targets || []).includes(seat.name)));
+      button.onclick = () => {
+        const selected = d.targets || [];
+        d.targets = selected.includes(seat.name) ? selected.filter(name => name !== seat.name) : [...selected, seat.name];
+        showComposer();
+      };
+      return button;
+    }));
+  }
+  $('send').disabled = !token || !current || Boolean(d.pending) || Boolean(conversations.get(current)?.running.length);
+  $('error').textContent = d.error;
+  resizeBody();
+}
+function resizeBody() {
+  const body = $('body'); body.style.height = 'auto';
+  body.style.height = Math.min(body.scrollHeight, parseFloat(getComputedStyle(body).maxHeight)) + 'px';
+}
+window.addEventListener('resize', resizeBody);
+function card(entry, colors) {
+  const article = node('article', 'entry');
+  if (colors[entry.sender] !== undefined) article.style.setProperty('--seat', 'var(--seat-' + colors[entry.sender] + ')');
+  article.append(node('header', '', '[' + entry.number + '] ' + entry.sender + ' → ' + entry.targets.join(' + ')));
+  entry.text.split(/(```[\s\S]*?```)/g).forEach((part, index) => {
+    if (part) article.append(node(index % 2 ? 'pre' : 'div', index % 2 ? '' : 'text', part));
+  });
+  return article;
+}
+function working(seat, colors) {
+  const article = node('article', 'entry');
+  if (colors[seat] !== undefined) article.style.setProperty('--seat', 'var(--seat-' + colors[seat] + ')');
+  const status = node('div', 'muted', t('working')); status.prepend(node('span', 'running-dot'));
+  article.append(node('header', '', seat), status);
+  article.setAttribute('role', 'status');
+  return article;
+}
+function showTimeline(data) {
+  const signature = JSON.stringify([Array.from(data.entries.values()), data.rounds, data.running]);
+  if (signature === data.signature) return;
+  data.signature = signature;
+  const timeline = $('timeline'), top = timeline.scrollTop;
+  const atBottom = timeline.scrollHeight - timeline.clientHeight - top <= 40;
+  const rounds = new Map(data.rounds.map(round => [round.request, round]));
+  const grouped = new Set(data.rounds.flatMap(round => round.replies));
+  const elements = [];
+  for (const entry of data.entries.values()) {
+    if (grouped.has(entry.number)) continue;
+    elements.push(card(entry, data.colors));
+    const round = rounds.get(entry.number);
+    const running = data.running.find(send => send.request === entry.number);
+    if (round || running) {
+      const replies = (round?.replies || []).map(number => data.entries.get(number)).filter(Boolean);
+      const grid = node('div', entry.targets.length > 1 ? 'replies' : '');
+      for (const seat of entry.targets) {
+        const reply = replies.find(item => item.sender === seat);
+        if (reply) grid.append(card(reply, data.colors));
+        else if (running) grid.append(working(seat, data.colors));
+      }
+      if (grid.childNodes.length) elements.push(grid);
+    }
+  }
+  for (const send of data.running) {
+    if (!data.entries.has(send.request)) {
+      const grid = node('div', 'replies');
+      send.to.forEach(seat => grid.append(working(seat, data.colors))); elements.push(grid);
+    }
+  }
+  $('entries').replaceChildren(...(elements.length ? elements : [node('p', 'muted', t('empty'))]));
+  timeline.scrollTop = atBottom ? timeline.scrollHeight : top;
+}
+async function refreshTag() {
+  const name = current;
+  if (!name) return;
+  const old = conversations.get(name);
+  const result = await api('/api/tag/' + encodeURIComponent(name) + '?after=' + (old?.last_number || 0));
+  const entries = old?.entries || new Map();
+  for (const number of entries.keys()) if (number > result.last_number) entries.delete(number);
+  result.entries.forEach(entry => entries.set(entry.number, entry));
+  const data = {...result, entries, signature: old?.signature};
+  conversations.set(name, data);
+  const d = draft(name);
+  if (d.targets === null) d.targets = result.last_targets.length ? result.last_targets : seats.slice(0, 1).map(seat => seat.name);
+  const sent = result.sends.find(send => send.id === d.pending);
+  if (sent && !sent.running) {
+    if (sent.error && !d.body) d.body = d.sentBody;
+    d.sentBody = '';
+    d.pending = null; d.error = sent.error; d.lastResult = sent.id;
+  } else if (!d.pending && result.sends[0] && !result.sends[0].running && d.lastResult !== result.sends[0].id) {
+    d.lastResult = result.sends[0].id;
+    if (!d.localError) d.error = result.sends[0].error;
+  }
+  if (name !== current) return;
+  const cwd = d.cwd && !result.exists ? d.cwd : result.cwd;
+  const parts = cwd.split('/').filter(Boolean);
+  $('cwd').textContent = (parts.length > 2 ? '…/' : cwd.startsWith('/') ? '/' : '') + parts.slice(-2).join('/');
+  $('cwd').title = cwd;
+  $('running-dot').hidden = !result.running.length;
+  $('running-dot').setAttribute('aria-label', t('working'));
+  showTimeline(data); showComposer();
+}
+async function refresh() {
+  if (polling || !token) return;
+  polling = true;
+  try {
+    const state = await api('/api/state'); seats = state.seats; tags = state.tags;
+    showTags(); await refreshTag(); showNotice('');
+  } catch (error) { showNotice(error.message); }
+  finally { polling = false; }
+}
+function openTag(name) {
+  current = name; document.body.classList.add('conversation-open');
+  $('new-conversation').close();
+  $('title').textContent = '#' + name; $('cwd').textContent = '';
+  $('cwd').title = ''; $('running-dot').hidden = true;
+  $('entries').replaceChildren(); $('timeline').scrollTop = 0;
+  if (conversations.has(name)) { conversations.get(name).signature = null; showTimeline(conversations.get(name)); }
+  showTags(); showComposer(); refresh();
+}
+$('back').onclick = () => document.body.classList.remove('conversation-open');
+$('start-new').onclick = () => {
+  $('new-conversation').showModal(); $('tag-name').focus();
+};
+$('cancel-new').onclick = () => $('new-conversation').close();
+$('body').oninput = () => { if (current) draft().body = $('body').value; resizeBody(); };
+$('write').onchange = () => { if (current) draft().write = $('write').checked; };
+$('new-tag').onsubmit = event => {
+  event.preventDefault();
+  const name = $('tag-name').value.replace(/^#/, '');
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(name)) { $('new-error').textContent = t('invalidTag'); return; }
+  $('new-error').textContent = '';
+  draft(name).cwd = $('new-cwd').value.trim(); openTag(name);
+  $('tag-name').value = $('new-cwd').value = '';
+};
+$('composer').onsubmit = async event => {
+  event.preventDefault();
+  if (!current || $('send').disabled) return;
+  const name = current, d = draft();
+  d.error = !d.targets?.length ? t('target') : d.write && d.targets.length !== 1 ? t('oneTarget') : !d.body.trim() ? t('emptyBody') : '';
+  d.localError = Boolean(d.error);
+  if (d.error) { showComposer(); return; }
+  d.pending = 'submitting'; showComposer();
+  try {
+    const data = {tag: name, to: d.targets, body: d.body, write: d.write};
+    if (d.cwd && !conversations.get(name)?.exists) data.cwd = d.cwd;
+    const result = await api('/api/send', data); d.pending = result.id; d.sentBody = data.body; d.write = false;
+    if (d.body === data.body) d.body = '';
+  } catch (error) { d.pending = null; d.error = error.message; d.localError = true; }
+  if (current === name) showComposer();
+  refresh();
+};
+$('body').onkeydown = event => {
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); $('composer').requestSubmit(); }
+};
+$('entries').append(node('p', 'muted', t('choose')));
+if (!token) { showNotice(t('token')); $('error').textContent = t('token'); }
+readToken(); showComposer(); refresh(); setInterval(refresh, 1500);
+</script></body></html>
+""".replace("/* palette */", COLOR_CSS)
+
+
+class WebError(BatonError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class WebScreen(ThreadingHTTPServer):
+    request_timeout = 10
+    shutdown_grace = 5
+
+    def __init__(self, home: Path, config: Config, port=8766, allow_hosts=(), cwd=None):
+        if "BATON_ACTIVE" in os.environ:
+            raise BatonError("Recursion guard: baton serve is disabled when BATON_ACTIVE is set.")
+        if not 0 <= port <= 65535:
+            raise BatonError("Port must be between 0 and 65535.")
+        hosts = set()
+        for host in allow_hosts:
+            try:
+                url = urllib.parse.urlsplit("//" + host)
+                valid = (url.hostname and url.port != 0 and not url.username and not url.password
+                         and not url.path and not url.query and not url.fragment
+                         and not re.search(r"[\s\x00-\x1f\x7f/*]", host))
+            except ValueError:
+                valid = False
+            if not valid:
+                raise BatonError("--allow-host requires a hostname with an optional port.")
+            hosts.add(host.lower())
+        self.home, self.config = home, config
+        self.cwd = Path(cwd or os.getcwd()).resolve()
+        self.sends = {}
+        self.send_lock = threading.RLock()
+        self.entry_cache = {}
+        self.cache_lock = threading.Lock()
+        self.request_slots = threading.BoundedSemaphore(32)
+        self.closing = False
+        self.token = secrets.token_hex(32)
+        super().__init__(("127.0.0.1", port), WebHandler)
+        self.hosts = hosts | {"127.0.0.1:" + str(self.server_port), "localhost:" + str(self.server_port)}
         try:
-            subprocess.run([opener, str(output)], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.CalledProcessError) as error:
-            print("baton: warning: could not open view: {}".format(error), file=sys.stderr)
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except BaseException:
+            self.server_close()
+            raise
+
+    def process_request(self, request, client_address) -> None:
+        if not self.request_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.request_slots.release()
+
+    def entries(self, tag: str) -> list:
+        with self.cache_lock:
+            directory = self.home / tag
+            try:
+                info = (directory / "msgs").stat()
+                stamp = (info.st_ino, info.st_mtime_ns)
+            except FileNotFoundError:
+                stamp = None
+            cached = self.entry_cache.get(tag)
+            if cached is None or cached[0] != stamp:
+                cached = (stamp, load_entries(directory))
+                self.entry_cache[tag] = cached
+            return cached[1]
+
+    def send_info(self, tag: str) -> list:
+        with self.send_lock:
+            return [{key: item[key] for key in ("id", "tag", "to", "request", "cwd", "running", "error")}
+                    for item in reversed(list(self.sends.values())) if item["tag"] == tag]
+
+    def state(self) -> dict:
+        with self.send_lock:
+            names = {item["tag"] for item in self.sends.values() if item["running"]}
+        names.update(path.name for path in self.home.iterdir() if TAG_PATTERN.fullmatch(path.name))
+        tags = []
+        for name in sorted(names):
+            directory = self.home / name
+            running = any(item["running"] for item in self.send_info(name))
+            try:
+                if not (directory / "msgs").is_dir() and not running:
+                    continue
+                running = running or (directory / ".lock").is_dir()
+                entries = self.entries(name)
+                if not entries and not running:
+                    continue
+                last_time = (directory / "msgs" / entries[-1].filename()).stat().st_mtime if entries else None
+                tags.append(dict(name=name, count=len(entries), last_time=last_time, running=running))
+            except (OSError, UnicodeError, BatonError, ValueError) as error:
+                tags.append(dict(name=name, count=0, last_time=None, running=running, error=str(error)))
+        return dict(seats=[dict(name=name, adapter=options["adapter"])
+                           for name, options in self.config.seats.items()], tags=tags)
+
+    def tag_data(self, tag: str, after: int) -> dict:
+        directory = self.home / tag
+        entries = self.entries(tag)
+        sends = self.send_info(tag)
+        cwd = read_value(directory / "cwd")
+        return dict(
+            cwd=cwd or (sends[0]["cwd"] if sends else str(self.cwd)), exists=bool(cwd),
+            entries=[dict(number=entry.number, sender=entry.sender, targets=entry.targets, text=entry.text)
+                     for entry in entries if entry.number > after],
+            last_number=entries[-1].number if entries else 0,
+            rounds=[dict(request=request.number, replies=[reply.number for reply in replies])
+                    for request, replies in entry_rounds(entries) if len(request.targets) > 1],
+            colors=seat_colors(entries, self.config.seats), sends=sends,
+            running=[item for item in sends if item["running"]],
+            last_targets=next((entry.targets for entry in reversed(entries) if entry.sender == "me"), []),
+        )
+
+    def start_send(self, data: dict) -> str:
+        if not isinstance(data, dict) or set(data) - {"tag", "to", "body", "write", "cwd"}:
+            raise BatonError("Expected a JSON object with tag, to, body, write and optional cwd.")
+        if not isinstance(data.get("tag"), str):
+            raise BatonError("tag must be a string.")
+        tag = validate_tag(data["tag"])
+        targets, body, write = data.get("to"), data.get("body"), data.get("write", False)
+        if not isinstance(targets, list) or not targets or any(not isinstance(seat, str) for seat in targets):
+            raise BatonError("to must be a nonempty list of seats.")
+        for seat in targets:
+            require_seat(validate_seat(seat), self.config)
+            if self.config.seats[seat]["adapter"] not in ADAPTERS:
+                raise BatonError("Adapter is not implemented yet: {}".format(seat))
+        if len(set(targets)) != len(targets):
+            raise BatonError("Duplicate seats in to are not allowed.")
+        if not isinstance(write, bool) or (write and len(targets) != 1):
+            raise BatonError("write requires exactly one target and must be a boolean.")
+        if not isinstance(body, str) or not body.strip():
+            raise BatonError("body must be a nonempty string.")
+        body.encode("utf-8")
+        with self.send_lock:
+            if self.closing:
+                raise WebError(503, "The web screen is shutting down.")
+            sends = self.send_info(tag)
+            if any(item["running"] for item in sends):
+                raise WebError(409, "#{} already has a running send.".format(tag))
+            if (self.home / tag / ".lock").is_dir():
+                raise WebError(409, lock_diagnosis(self.home / tag))
+            saved_cwd = read_value(self.home / tag / "cwd")
+            if "cwd" in data and saved_cwd:
+                raise BatonError("cwd is for a new tag only.")
+            cwd = data.get("cwd", sends[0]["cwd"] if sends else str(self.cwd))
+            if not isinstance(cwd, str) or not cwd or any(char in cwd for char in "\x00\n\r"):
+                raise BatonError("cwd must be a working directory path.")
+            try:
+                cwd.encode("utf-8")
+                cwd = Path(saved_cwd or cwd).expanduser()
+                if not cwd.is_absolute():
+                    cwd = self.cwd / cwd
+                cwd = cwd.resolve()
+                if not cwd.is_dir():
+                    raise BatonError("Working directory does not exist: {}".format(cwd))
+            except (OSError, ValueError, RuntimeError) as error:
+                raise BatonError("Invalid working directory: {}".format(error)) from None
+            entries = self.entries(tag)
+            item = dict(id=uuid.uuid4().hex, tag=tag, to=targets,
+                        request=entries[-1].number + 1 if entries else 1, cwd=str(cwd), running=True, error="")
+            env = dict(os.environ, BATON_SERVE_CHILD="1", BATON_HOME=str(self.home))
+            argv = [sys.executable, str(Path(__file__).resolve()), "send", "--from", "me",
+                    "--tag=" + tag, "--to", ",".join(targets), "--body", "-", "--cwd", str(cwd)]
+            if write:
+                argv.append("--write")
+            errors = tempfile.TemporaryFile(dir=str(self.home), mode="w+t", encoding="utf-8", errors="replace")
+            try:
+                process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                           stderr=errors, env=env, cwd=str(self.cwd), start_new_session=True,
+                                           preexec_fn=default_child_signals)
+            except BaseException:
+                errors.close()
+                raise
+            item["process"] = process
+            worker = threading.Thread(target=self.finish_send, args=(item, body, errors))
+            item["worker"] = worker
+            self.sends[item["id"]] = item
+            worker.start()
+            return item["id"]
+
+    def finish_send(self, item: dict, body: str, errors) -> None:
+        process = item["process"]
+        error = ""
+        try:
+            process.communicate(body.encode("utf-8"))
+            if process.returncode:
+                errors.seek(0)
+                error = "".join(deque(errors, maxlen=20)).strip() or "Send failed (exit {}).".format(
+                    process.returncode)
+        except OSError as failure:
+            error = str(failure)
+            kill_group(process)
+        finally:
+            process.wait()
+            errors.close()
+            with self.send_lock:
+                item.update(running=False, error=error)
+
+    def stop_children(self) -> None:
+        with self.send_lock:
+            self.closing = True
+            items = list(self.sends.values())
+            for item in items:
+                if item["running"] and item["process"].poll() is None:
+                    try:
+                        os.killpg(item["process"].pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+        deadline = time.monotonic() + self.shutdown_grace
+        for item in items:
+            item["worker"].join(timeout=max(0, deadline - time.monotonic()))
+        with self.send_lock:
+            for item in items:
+                if item["running"] and item["process"].poll() is None:
+                    kill_group(item["process"])
+        for item in items:
+            item["worker"].join()
+
+
+class WebHandler(BaseHTTPRequestHandler):
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self.server.request_timeout)
+
+    def handle(self) -> None:
+        self.expired = False
+
+        def expire():
+            self.expired = True
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+        timer = threading.Timer(self.server.request_timeout, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
+        finally:
+            timer.cancel()
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def respond(self, status: int, value, page=False) -> None:
+        content = (value if page else json.dumps(value, ensure_ascii=False)).encode("utf-8", errors="replace")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8" if page else "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                         "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                         "frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD":
+            self.wfile.write(content)
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        self.close_connection = True
+        if self.request_version == "HTTP/0.9":
+            self.request_version = "HTTP/1.0"
+        self.respond(code, dict(error=message or self.responses.get(code, ("Request failed",))[0]))
+
+    def handle_route(self) -> None:
+        try:
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or hosts[0].lower() not in self.server.hosts:
+                raise WebError(403, "Host is not allowed.")
+            url = urllib.parse.urlsplit(self.path)
+            if url.scheme or url.netloc or not self.path.startswith("/"):
+                raise WebError(400, "Request target must be an absolute path.")
+            path = urllib.parse.unquote(url.path)
+            if path.startswith("/api/"):
+                provided = self.headers.get_all("Authorization", [])
+                if len(provided) != 1 or not secrets.compare_digest(
+                    provided[0].encode("utf-8"), ("Bearer " + self.server.token).encode("ascii")
+                ):
+                    raise WebError(401, "A valid token is required.")
+            if self.command == "POST":
+                if path != "/api/send":
+                    raise WebError(404, "Route not found.")
+                origins = self.headers.get_all("Origin", [])
+                if origins:
+                    try:
+                        origin = urllib.parse.urlsplit(origins[0])
+                    except ValueError:
+                        raise WebError(403, "Origin is not allowed.") from None
+                    if (len(origins) != 1 or origin.scheme not in ("http", "https")
+                            or origin.netloc.lower() not in self.server.hosts
+                            or origin.path or origin.query or origin.fragment):
+                        raise WebError(403, "Origin is not allowed.")
+                if self.headers.get_content_type() != "application/json":
+                    raise WebError(415, "Content-Type must be application/json.")
+                lengths = self.headers.get_all("Content-Length", [])
+                if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]) or "Transfer-Encoding" in self.headers:
+                    raise WebError(400, "A Content-Length is required.")
+                size = lengths[0].lstrip("0") or "0"
+                if len(size) > 7 or int(size) > 1024 * 1024:
+                    raise WebError(413, "JSON body exceeds 1 MiB.")
+                length = int(size)
+
+                def integer(value):
+                    if len(value.lstrip("-")) > 32:
+                        raise ValueError("Integer exceeds 32 digits")
+                    return int(value)
+
+                try:
+                    body = self.rfile.read(length)
+                    if self.expired:
+                        raise WebError(408, "Request timed out.")
+                    if len(body) != length:
+                        raise ValueError("Incomplete body")
+                    data = json.loads(body, parse_int=integer)
+                except (ValueError, UnicodeError, RecursionError):
+                    raise WebError(400, "Invalid JSON body.") from None
+                self.respond(202, dict(id=self.server.start_send(data)))
+                return
+            elif self.command in ("GET", "HEAD"):
+                if path == "/":
+                    self.respond(200, WEB_PAGE, page=True)
+                    return
+                if path == "/api/state":
+                    self.respond(200, self.server.state())
+                    return
+                if path.startswith("/api/tag/"):
+                    tag = validate_tag(path[len("/api/tag/"):])
+                    after = urllib.parse.parse_qs(url.query, keep_blank_values=True).get("after", ["0"])
+                    if len(after) != 1 or not re.fullmatch(r"[0-9]{1,32}", after[0]):
+                        raise WebError(400, "after must be a nonnegative entry number.")
+                    self.respond(200, self.server.tag_data(tag, int(after[0])))
+                    return
+            else:
+                raise WebError(405, "Method is not allowed.")
+            raise WebError(404, "Route not found.")
+        except (BatonError, ValueError) as error:
+            self.respond(getattr(error, "status", 400), dict(error=str(error)))
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
+        except OSError:
+            self.respond(500, dict(error="Could not read or write baton state."))
+
+    do_GET = do_POST = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = handle_route
+
+
+def serve(args: argparse.Namespace, home: Path, config: Config) -> None:
+    server = WebScreen(home, config, args.port, args.allow_host)
+    try:
+        url = "http://127.0.0.1:{}/#t={}".format(server.server_port, server.token)
+        print("baton: serving " + url, flush=True)
+        server.serve_forever(poll_interval=0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop_children()
+        server.server_close()
 
 
 def open_tag(args: argparse.Namespace, home: Path, config: Config) -> None:
@@ -1468,6 +2237,9 @@ def make_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("open", help="open a conversation in the Codex or Claude app")
     command.add_argument("tag")
     command.add_argument("seat", nargs="?")
+    command = commands.add_parser("serve", help="run the local web screen")
+    command.add_argument("--port", type=int, default=8766, metavar="N")
+    command.add_argument("--allow-host", action="append", default=[], metavar="HOST")
     commands.add_parser("list", help="list tags and sessions")
     command = commands.add_parser("reset", help="forget sessions, retaining the log")
     command.add_argument("tag")
@@ -1489,6 +2261,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             view_tag(args, home)
         elif args.command == "open":
             open_tag(args, home, config)
+        elif args.command == "serve":
+            serve(args, home, config)
         elif args.command == "list":
             list_tags(home, config)
         elif args.command == "reset":

@@ -24,6 +24,8 @@ def record_call(prompt):
             name: os.environ.get(name)
             for name in ("BATON_ACTIVE", "CLAUDECODE", "BATON_TEST_ENV", "DSH_PERMISSION_MODE")
         },
+        "serve_env": {name: value for name, value in os.environ.items() if name.startswith("BATON_SERVE_")},
+        "baton_env": {name: value for name, value in os.environ.items() if name.startswith("BATON_")},
     }
     if agent == "dsh":
         record["executable"] = sys.argv[0]

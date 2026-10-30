@@ -222,6 +222,28 @@ the system setting. Entry text stays literal and HTML-escaped, with fenced code
 in horizontally scrolling blocks. There are no scripts or external resources.
 View takes no lock and leaves all cursors unchanged, so it also works during a send.
 
+## Web screen
+
+Run `baton serve` and open the new token link printed at each start.
+The screen reads tags and sends messages as `me`. It binds only to `127.0.0.1`,
+on port 8766 by default. The page remembers the link on that device until the
+next start. Keep it private; the server holds the token only in memory.
+
+The token and Host/Origin checks protect against unauthorized access from other
+devices and web pages, but cannot stop programs running as your user.
+Agents rely on their own OS sandbox, so read-only is the default and file changes
+require an explicit choice for each send.
+
+To reach it over your private Tailscale network:
+
+```sh
+baton serve --allow-host NAME.ts.net
+tailscale serve --bg 8766
+```
+
+Use your device's Tailscale hostname and open `https://NAME.ts.net/#t=TOKEN`,
+using the token from baton's printed link. Never use a public tunnel or Tailscale Funnel.
+
 ## Storage and safety
 
 `BATON_HOME` defaults to `~/.baton`. Each tag contains:

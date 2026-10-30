@@ -42,6 +42,7 @@ baton reset TAG [SEAT...]   forget sessions so the next send starts fresh
 baton seats                 list configured seats and their resolved options
 baton view TAG [--out FILE] write a self-contained HTML view of the tag (stage 7)
 baton open TAG [SEAT]       open the seat's conversation in the Codex or Claude app
+baton serve [--port N] [--allow-host HOST]...   run the local web screen
 ```
 
 - `TAG` may be written with or without a leading `#`. Allowed: `[A-Za-z0-9._-]`,
@@ -378,6 +379,89 @@ its absolute path. `--open` then opens it with `open` (macOS) or `xdg-open`
 - Light and dark via `prefers-color-scheme`. Readable at 375px width, no
   horizontal page scroll (long lines wrap; code blocks scroll inside).
 - `baton view` takes no lock and changes no cursors.
+
+## Web screen
+
+`baton serve [--port N] [--allow-host HOST]...` runs a local web screen
+until interrupted. stdlib only (`ThreadingHTTPServer`), one inline page. Default
+port 8766. It never binds anything but 127.0.0.1. Reaching it from another
+device is left to a private network tool in front of it, e.g.
+`tailscale serve --bg 8766` with `--allow-host NAME.ts.net`.
+
+Security:
+- Threat model: the token and the checks below stop other devices, web pages, and
+  anything that cannot run code as this user. They do not stop a process running
+  as this user: it can read the browser profile, write `msgs/` directly, or start its
+  own server. The boundary against agents is each agent's own OS sandbox. That is
+  why read-only is the default and why write mode is an explicit choice per send.
+- Token: 32 random bytes made at each start and held only in server memory. It is
+  not written to a file, a child's env, or argv, so it does not outlive the server. The
+  start line prints `http://127.0.0.1:PORT/#t=TOKEN`, so each start needs the new
+  link. The fragment never reaches a server log. The page moves it to `localStorage`
+  (a phone keeps working after the tab closes; the browser keeps that on disk in its
+  profile), strips it with `history.replaceState`, and sends `Authorization: Bearer`.
+  It also handles `hashchange`, so a link pasted into an open tab works. A 401 clears
+  the stored token and asks for the new link. Compare with `secrets.compare_digest`.
+  Every `/api/` route requires it. `GET /` carries no data.
+- `Host` must be `127.0.0.1:PORT`, `localhost:PORT` or an `--allow-host` value,
+  else 403 (DNS rebinding). A POST with an `Origin` must match the same list.
+- Only `POST /api/send` reads a body; any other POST is 404 before reading. The body
+  must be `application/json`, at most 1 MiB; integers longer than 32 digits are
+  rejected at parse time. The socket timeout bounds a whole request, not one read.
+  At most 32 requests are served at once; beyond that the connection is closed.
+- Headers: `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
+  script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
+- The page renders every value with `textContent`, never `innerHTML`.
+- Refuses to start when `BATON_ACTIVE` is set.
+
+API (JSON):
+- `GET /api/state`: seats (name, adapter), tags (name, entry count, last time, running).
+- `GET /api/tag/NAME?after=N`: cwd, entries after N, running sends.
+- `POST /api/send`: `{tag, to: [seats], body, write, cwd}`; 202 with a send id, 409
+  when that tag already has a running send, 400 on validation. `cwd` is for a new
+  tag only and defaults to the directory serve was started in.
+
+Sending: the server runs this same script as `baton send --from me …` in a child
+process (body on stdin), so locks, the secret guard, commit rules and adapters stay in
+one place. `--from me` is accepted only when the env has `BATON_SERVE_CHILD=1` and no
+`BATON_ACTIVE`. This guards against mistakes (an agent or a script passing the
+wrong name); it is not a security boundary. baton removes the variable before running
+any agent. `me` is a reserved sender: not valid as a seat name, gets no cursors, and
+does not appear in `--to`. stdout is discarded; on a non-zero exit the stderr tail
+is kept with the send and shown on the page. `--force` is not available from the
+page. `write` requires exactly one target, and the page clears the box after each send.
+On shutdown baton sends SIGTERM to running children, waits 5 seconds, then SIGKILLs
+their process groups. Children start with default signal handlers. API errors are
+always a JSON response: a bad `cwd` is a 400, and one unreadable tag is listed with an
+`error` field rather than failing `/api/state`. A tag locked with no send from this
+server reports the lock's pid and path instead of a bare 409. A first send's `cwd`
+is stored even when the send fails, and a failed first send leaves no phantom tag.
+
+The page polls `/api/state` and the open tag every 1.5 seconds; `after` keeps it
+cheap, and tag dirs are re-read only when their `msgs/` mtime changes. Each running target shows a working state in its place in the round. No
+partial replies. Layout: two panes, a tag list (a dot marks a tag with a running
+send) and one conversation read as a single timeline. Fan-out rounds sit side by
+side in a grid as in the view; no per-seat tabs. Below the timeline: a composer with
+seat chips (the last targets preselected; a seat that no longer exists is
+dropped from the selection), the write box, and a send button. The new-tag form opens
+from one button in the tag list, nowhere else. Chips are not rebuilt unless they
+changed. The composer clears when a send is accepted, keeps its text on a rejected
+send, and restores it if that send later fails. Notices (a 401, a failed poll, a send
+error) appear in the conversation panel, visible on both phone screens.
+The header shows the cwd on one line, shortened to its last two parts, full path on
+hover. A running tag shows a clear animated dot, honouring reduced-motion. Below 768px
+the panes become two screens with a back button, rounds stack, the message box starts
+at two lines and grows up to 40% of the screen, the keyboard hint is hidden, and the
+send button sits beside the write box. Light
+and dark, usable at 375px, strings in English and Japanese chosen from
+`navigator.language`.
+
+Also in the `baton list`/`log`/`view` output: `me` entries appear like any other.
+Tests: token required on every route, wrong Host/Origin, oversize body, content type,
+`me` rejected as a seat, send through a fake agent end to end, 409, cwd for new tag,
+write with two targets, stderr surfaced, children stopped on shutdown, `after`,
+no token in any file under BATON_HOME, JSON of hostile entry text.
 
 ## Install
 
