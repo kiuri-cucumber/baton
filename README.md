@@ -2,8 +2,9 @@
 
 Pass requests between AI coding agents in named, persistent conversations
 (tags). CLI seats keep their own agent sessions; everyone shares a plain-file
-log. Supports Claude Code, Codex, OpenCode, and OpenAI-compatible APIs, one
-target per send. Requires Python 3.9+; CLI seats need the target CLI on `PATH`.
+log. Supports Claude Code, Codex, OpenCode, and OpenAI-compatible APIs, with
+concurrent sends to multiple targets. Requires Python 3.9+; CLI seats need
+the target CLI on `PATH`.
 No Python packages are needed.
 Works on macOS and Linux.
 
@@ -124,18 +125,30 @@ baton log review 4
 baton list
 baton reset review codex
 baton seats
+baton send --from claude --to codex,deepseek --tag review --note 'Review independently.'
 ```
 
 At least one of `--body -` (stdin) and `--note TEXT` is required; notes append
-`[note] TEXT`. Without `--to`, baton uses this sender's last target in the tag;
+`[note] TEXT`. Without `--to`, baton uses this sender's last target list in the tag;
 the first send requires an explicit target. Tags allow 1–64 ASCII letters,
 digits, dots, underscores, and hyphens, and cannot start with a dot.
 `--cwd DIR` chooses the first successful send's working directory; the tag keeps it.
 Use `--write` only when you want the target to edit files.
 
 Skills accept `/baton #tag [@seat ...] text` and display baton's output verbatim.
-Multiple targets and `baton view` are planned for later stages. Reset forgets
-sessions and their seen cursors; the next call receives the full retained log.
+`/baton #tag @a @b text` maps to `--to a,b`, preserving the target order.
+`baton view` is planned for a later stage. Reset forgets sessions and their
+seen cursors; the next call receives the full retained log.
+
+`--to a,b` runs both targets concurrently against the same log snapshot, ending
+with this round's request. Neither sees the other's reply until the next round.
+Stateful CLI and stateless API seats can be mixed. Duplicate targets and the
+`--from` seat are rejected. Replies are stored and printed in `--to` order;
+failures follow on stderr with each target's stderr tail. If some targets fail,
+successful replies are kept and failed seats' sessions and cursors stay unchanged.
+Exit status is 0 only when every target answers. If all fail, the request is removed.
+Ctrl-C, SIGTERM, and SIGHUP kill every child process group and discard the round
+while targets are running, including any replies already received.
 
 ## Storage and safety
 
@@ -144,6 +157,7 @@ sessions and their seen cursors; the next call receives the full retained log.
 ```text
 <tag>/cwd
 <tag>/msgs/0001-claude-codex.md
+<tag>/msgs/0003-claude-codex+deepseek.md
 <tag>/sessions/<seat>
 <tag>/seen/<seat>
 <tag>/read/<seat>
@@ -155,10 +169,12 @@ sessions and their seen cursors; the next call receives the full retained log.
 Messages are UTF-8, preserved verbatim. `seen` tracks what an agent session
 received; `read` tracks what the human at a seat saw. Every entry after that
 cursor appears before the reply, including headless replies under the human's
-own seat name; this send's request is excluded. Before commit, a failed send
-removes only its pending request, including on timeouts, Ctrl-C, SIGTERM, and
-SIGHUP. Reply and metadata writes commit before output; an output error exits 1
-and keeps the log and cursors. Failed first sends do not fix the tag's cwd.
+own seat name; this send's request is excluded. The first written reply commits
+the round. If no reply is committed, failure removes only its pending request,
+including on timeouts, Ctrl-C, SIGTERM, and SIGHUP. Fan-out cursors stay at the
+request so the next round includes every peer reply. Reply and metadata writes
+commit before output; an output error exits 1 and keeps the log and cursors.
+Failed first sends do not fix the tag's cwd.
 Child stderr stays in its log and only its last 20 lines appear on failure.
 The lock holds the sender process's pid, and a competing send or reset reports
 whether it is alive or dead. The lock is released on completion or handled

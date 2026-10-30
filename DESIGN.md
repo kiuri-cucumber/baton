@@ -98,6 +98,15 @@ On a hit: print which pattern matched (never the value) and exit 1.
   the log, tries the remaining writes and the output, and exits 1.
 - SIGTERM/SIGHUP handlers are installed only when that signal is not already
   ignored (respect `nohup`).
+- Only the first SIGINT/SIGTERM/SIGHUP interrupts; the handler then ignores
+  all three so cleanup (killing every child group) always completes. The
+  kill loop tolerates per-child errors and never stops early.
+- From writing the first reply entry until the cursor updates finish, those
+  signals are blocked (`signal.pthread_sigmask`) and delivered afterwards, so
+  an interrupt cannot split a commit. The commit decision is "does any reply
+  file exist on disk", never in-memory bookkeeping.
+- A process is removed from the kill set (under the lock) before it is
+  reaped, so `killpg` never targets a reaped pid.
 - stdout/stderr are written as UTF-8 regardless of locale.
 - `cwd` is fixed by the first *successful* send.
 - The lock dir holds `pid`. If the lock exists, the error says whether that
@@ -234,20 +243,56 @@ Stateless adapters receive the new-session form every time (full log).
    `== #TAG reply from SEAT [N] (session SID) ==` then the reply verbatim.
 3. Update `seen/<to>` and `read/<from>`.
 
-## Fan-out (stage 6)
+## Fan-out
 
-`--to a,b` sends one request entry, runs all targets concurrently (threads),
-and writes replies in `--to` order once all finish. Each target sees the log
-only up to the request entry — never another target's reply from the same
-round. Later rounds see everything. A target that fails is reported; the
-others' replies are still recorded; exit status 1.
+`--to a,b` sends one request entry (`NNNN-from-a+b.md`) and runs all targets
+concurrently (one thread each; each child is its own process group).
+- Each target's prompt is built from the log up to and including the request
+  entry, so no target sees another target's reply from the same round. Later
+  rounds see everything (via `seen/<target>` as usual).
+- Replies are numbered and written in `--to` order after all targets finish
+  (successful ones only). Each successful target gets its own `sessions`,
+  `seen` updates. The commit point is the first reply entry written: if no
+  target succeeded, the request entry is removed as in a single send.
+- `read/<from>` advances to the last written reply; `last_to/<from>` stores
+  the full target list, so a later send without `--to` fans out again.
+- Output: replies in `--to` order, then one line per failed target
+  `== #TAG SEAT failed: <message> ==` with its stderr tail. Exit 1 if any
+  target failed.
+- Ctrl-C/SIGTERM/SIGHUP stop every child; replies already received are not
+  written (nothing is committed unless all threads have returned).
+- Duplicate seats in `--to` are an error. `--write` with more than one
+  target is an error (agents would edit the same tree at once).
+- Cursors: each successful target's `seen` is set to the request entry
+  number. When building a continuation prompt for target T, entries are
+  taken after `seen/T`, except T's own replies in the run of reply entries
+  that immediately follows the request at `seen/T` (T already has them in
+  its session). So T sees its peers' replies from that round, never its own
+  echoed back. A failed target keeps its older cursor.
+- If writing a reply fails, the remaining replies are still attempted; any
+  written reply commits the round, the first error is reported, exit 1.
 
-## View (stage 7)
+## View
 
-`baton view TAG` writes one self-contained HTML file (inline CSS, no JS
-dependencies, no network) to `--out` or `<BATON_HOME>/<tag>/view.html`, and
-prints its path. Entries as cards, colored per seat, fan-out replies side by
-side, readable on a phone.
+`baton view TAG [--out FILE] [--open]` writes one self-contained HTML file to
+`--out` or `<BATON_HOME>/<tag>/view.html` (atomic write, mode 0600) and prints
+its absolute path. `--open` then opens it with `open` (macOS) or `xdg-open`
+(Linux) if available; failure to open is a warning, not an error.
+
+- No network, no external fonts/scripts/images. Inline CSS; at most a few
+  lines of inline JS (none required to read the page).
+- All entry text is HTML-escaped. Markdown is NOT rendered (no parser in the
+  stdlib); text is shown in a `white-space: pre-wrap` block with a monospace
+  fallback for fenced code. Safety over prettiness.
+- Header: `#TAG`, cwd, entry count, seats with session ids, generated time.
+- Entries in order as cards: number, sender → receivers, text. Each seat gets
+  a stable color from a fixed palette by order of first appearance.
+- A fan-out request is followed by its replies from that round (consecutive
+  entries replying to that request's sender, one per target) laid out side
+  by side on wide screens, stacked on phones (CSS grid, `minmax`).
+- Light and dark via `prefers-color-scheme`. Readable at 375px width, no
+  horizontal page scroll (long lines wrap; code blocks scroll inside).
+- `baton view` takes no lock and changes no cursors.
 
 ## Install
 

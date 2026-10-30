@@ -9,9 +9,9 @@ Use the tag and routing supplied in `/baton #tag [@seat ...] text`.
 Pass the user's text after the tag and routing **verbatim** as the body on stdin.
 Do not summarize it, add context, or prepend speaker labels.
 
-1. Map `@seat` names to `--to seat` (comma-separated for multiple seats).
-   With no `@seat`, omit `--to`; baton uses this seat's last target in the tag.
-   Stage 1 accepts one target; multiple targets report a fan-out error.
+1. Map `@seat` names to `--to seat`, preserving their order:
+   `/baton #tag @a @b text` maps to `--to a,b` with `text` as the body.
+   With no `@seat`, omit `--to`; baton uses this seat's last target list in the tag.
 2. Run `baton send --from codex --tag TAG --body -`, adding routing if supplied.
    Use a quoted heredoc with a delimiter absent from the user's text.
    Request the **longest available command timeout**; sends can exceed ten

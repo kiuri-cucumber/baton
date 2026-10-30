@@ -18,6 +18,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Dict, Iterator, List, Optional
 import urllib.error
 import urllib.parse
@@ -52,6 +54,7 @@ class Request:
     options: dict
     timeout: float
     stderr_path: Path
+    children: Optional[ChildProcesses] = None
 
 
 @dataclass
@@ -83,6 +86,7 @@ SEAT_PATTERN = re.compile(r"[A-Za-z0-9_]+\Z")
 ENTRY_PATTERN = re.compile(
     r"([0-9]{4,})-([A-Za-z0-9_]+-[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*)\.md\Z"
 )
+INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 SECRET_PATTERNS = (
     ("API token (sk-)", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
     ("GitHub token", re.compile(r"\b(?:gh[posur]_|github_pat_)[A-Za-z0-9_]{20,}")),
@@ -279,6 +283,54 @@ def stderr_tail(path: Path) -> str:
         return ""
 
 
+def kill_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class ChildProcesses:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.stopped = False
+        self.processes = set()
+
+    def start(self, *args, **kwargs) -> subprocess.Popen:
+        with self.lock:
+            if self.stopped:
+                raise AdapterError("interrupted")
+            process = subprocess.Popen(*args, **kwargs)
+            self.processes.add(process)
+            return process
+
+    def discard(self, process: subprocess.Popen) -> None:
+        with self.lock:
+            self.processes.discard(process)
+
+    def wait(self, process: subprocess.Popen, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.lock:
+                self.processes.discard(process)
+                if process.poll() is not None:
+                    return
+                self.processes.add(process)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            time.sleep(min(0.05, remaining))
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopped = True
+            for process in self.processes:
+                try:
+                    kill_group(process)
+                except OSError:
+                    pass
+
+
 class Adapter:
     name = ""
     stateful = True
@@ -306,17 +358,20 @@ class Adapter:
                 input_file.seek(0)
                 process = None
                 try:
-                    process = subprocess.Popen(
+                    start = req.children.start if req.children else subprocess.Popen
+                    process = start(
                         argv, stdin=input_file, stdout=output, stderr=errors,
                         cwd=str(req.cwd), env=env, start_new_session=True,
                     )
-                    process.wait(timeout=req.timeout)
+                    if req.children:
+                        req.children.wait(process, req.timeout)
+                    else:
+                        process.wait(timeout=req.timeout)
                 finally:
                     if process is not None:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError):
-                            pass
+                        if req.children:
+                            req.children.discard(process)
+                        kill_group(process)
                         process.wait()
                     errors.seek(0)
                     atomic_write(req.stderr_path, errors.read())
@@ -547,7 +602,7 @@ def load_entries(directory: Path) -> List[Entry]:
 
 def make_prompt(
     tag: str, sender: str, cwd: Path, entries: List[Entry],
-    continued: bool, seen: int, write: bool,
+    continued: bool, seen: int, write: bool, target: str,
 ) -> str:
     if continued:
         introduction = (
@@ -567,10 +622,24 @@ def make_prompt(
         if write else
         "Do not change files. Read, investigate, and reply with your opinion and evidence."
     )
+    previous = next((entry for entry in entries if entry.number == seen), None)
+    reply_run = previous is not None
+    remaining = set(previous.targets) if previous else set()
+    visible = []
+    for entry in entries:
+        if entry.number <= seen:
+            continue
+        reply_run = (
+            reply_run and entry.sender in remaining and entry.targets == [previous.sender]
+        )
+        if reply_run:
+            remaining.remove(entry.sender)
+        if not (continued and reply_run and entry.sender == target):
+            visible.append(entry)
     return (
         introduction + "Rules: do not use baton to contact anyone else. " + rule + "\n"
         + "Reply to the last entry [{}].\n\n".format(entries[-1].number)
-        + "".join(entry.formatted() for entry in entries if entry.number > seen)
+        + "".join(entry.formatted() for entry in visible)
     )
 
 
@@ -581,7 +650,60 @@ def require_seat(name: str, config: Config) -> None:
         )
 
 
-def send(args: argparse.Namespace, home: Path, config: Config) -> None:
+def run_adapter(adapter: Adapter, req: Request) -> Reply:
+    reply = adapter.run(req)
+    if not reply.text.strip():
+        raise adapter.fail(req, "empty reply")
+    if adapter.stateful and (
+        not reply.session_id or not reply.session_id.strip()
+        or "\n" in reply.session_id or "\r" in reply.session_id
+    ):
+        raise adapter.fail(req, "missing or invalid session id")
+    return reply
+
+
+def run_targets(jobs: list) -> list:
+    if len(jobs) == 1:
+        adapter, req = jobs[0]
+        return [(run_adapter(adapter, req), None)]
+    children = ChildProcesses()
+    results = [None] * len(jobs)
+    finished = [threading.Event() for _ in jobs]
+    workers = []
+
+    def run(index, adapter, req):
+        try:
+            results[index] = (run_adapter(adapter, req), None)
+        except BaseException as error:
+            results[index] = (None, error)
+        finally:
+            finished[index].set()
+
+    try:
+        for index, (adapter, req) in enumerate(jobs):
+            req.children = children
+            # HTTP calls cannot be interrupted; they have no children or file writes.
+            worker = threading.Thread(
+                target=run, args=(index, adapter, req),
+                daemon=isinstance(adapter, OpenAIAdapter),
+            )
+            workers.append(worker)
+            worker.start()
+        while not all(done.is_set() for done in finished):
+            for done in finished:
+                done.wait(timeout=0.05)
+        for worker in workers:
+            worker.join()
+    finally:
+        children.stop()
+        for worker, done in zip(workers, finished):
+            if not worker.daemon and worker.ident is not None:
+                while not done.wait(timeout=0.05):
+                    pass
+    return results
+
+
+def send(args: argparse.Namespace, home: Path, config: Config) -> int:
     if "BATON_ACTIVE" in os.environ:
         raise BatonError("Recursion guard: baton send is disabled when BATON_ACTIVE is set.")
     tag = validate_tag(args.tag)
@@ -599,14 +721,15 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> None:
         targets = parse_targets(previous)
     if sender in targets:
         raise BatonError("--to must not include the --from seat.")
-    if len(targets) > 1:
-        raise BatonError("fan-out not implemented yet; specify exactly one --to seat.")
-    target = targets[0]
-    require_seat(target, config)
-    options = config.seats[target]
-    if options["adapter"] not in ADAPTERS:
-        raise BatonError("Adapter '{}' is not implemented yet.".format(options["adapter"]))
-    adapter = ADAPTERS[options["adapter"]]
+    if len(set(targets)) != len(targets):
+        raise BatonError("Duplicate seats in --to are not allowed.")
+    if args.write and len(targets) > 1:
+        raise BatonError("--write requires exactly one target.")
+    for target in targets:
+        require_seat(target, config)
+        options = config.seats[target]
+        if options["adapter"] not in ADAPTERS:
+            raise BatonError("Adapter '{}' is not implemented yet.".format(options["adapter"]))
     if args.body is None and args.note is None:
         raise BatonError("At least one of --body - or --note TEXT is required.")
     body = sys.stdin.buffer.read().decode("utf-8") if args.body == "-" else ""
@@ -631,70 +754,106 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> None:
         number = entries[-1].number + 1 if entries else 1
         request = Entry(number, sender, targets, content)
         entries.append(request)
-        session_id = (read_value(directory / "sessions" / target) or None) if adapter.stateful else None
-        continued = adapter.stateful and session_id is not None
-        seen = read_number(directory / "seen" / target) if continued else 0
-        prompt = make_prompt(tag, sender, cwd, entries, continued, seen, args.write)
-        pending = directory / "msgs" / request.filename()
-        response = None
-        failure = None
-        try:
-            atomic_write(pending, request.text.encode("utf-8"))
-            req = Request(
-                prompt=prompt, session_id=session_id if continued else None,
-                cwd=cwd, write=args.write,
+        jobs = []
+        for target in targets:
+            options = config.seats[target]
+            adapter = ADAPTERS[options["adapter"]]
+            session_id = (read_value(directory / "sessions" / target) or None) if adapter.stateful else None
+            continued = adapter.stateful and session_id is not None
+            seen = read_number(directory / "seen" / target) if continued else 0
+            jobs.append((adapter, Request(
+                prompt=make_prompt(tag, sender, cwd, entries, continued, seen, args.write, target),
+                session_id=session_id, cwd=cwd, write=args.write,
                 model=args.model if args.model is not None else options.get("model"),
                 effort=args.effort if args.effort is not None else options.get("effort"),
                 options=options, timeout=config.timeout_sec,
                 stderr_path=directory / (".stderr.{}.log".format(target)),
-            )
-            reply = adapter.run(req)
-            if not reply.text.strip():
-                raise adapter.fail(req, "empty reply")
-            if adapter.stateful and (
-                not reply.session_id or not reply.session_id.strip()
-                or "\n" in reply.session_id or "\r" in reply.session_id
-            ):
-                raise adapter.fail(req, "missing or invalid session id")
-            response = Entry(number + 1, target, [sender], reply.text)
-            atomic_write(directory / "msgs" / response.filename(), response.text.encode("utf-8"))
-        except BaseException as error:
-            if response is None or not (directory / "msgs" / response.filename()).exists():
-                pending.unlink(missing_ok=True)
-                raise
-            failure = error
-        updates = [(directory / "sessions" / target, reply.session_id + "\n" if adapter.stateful else None)]
-        if not saved_cwd:
-            updates.append((directory / "cwd", str(cwd) + "\n"))
-        updates += [
-            (directory / "seen" / target, str(response.number) + "\n"),
-            (directory / "last_to" / sender, ",".join(targets) + "\n"),
-            (directory / "read" / sender, str(response.number) + "\n"),
-        ]
-        for path, value in updates:
+            )))
+        pending = directory / "msgs" / request.filename()
+        responses = []
+        failure = None
+        previous_mask = None
+        try:
             try:
-                if value is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    atomic_write(path, value.encode("utf-8"))
+                atomic_write(pending, request.text.encode("utf-8"))
+                results = run_targets(jobs)
+                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPT_SIGNALS)
+                next_number = number + 1
+                for target, (reply, error) in zip(targets, results):
+                    if error is not None:
+                        continue
+                    response = Entry(next_number, target, [sender], reply.text)
+                    path = directory / "msgs" / response.filename()
+                    responses.append((target, reply, response))
+                    try:
+                        atomic_write(path, response.text.encode("utf-8"))
+                        written = path.exists()
+                    except BaseException as error:
+                        if failure is None:
+                            failure = error
+                        written = path.exists()
+                    if written:
+                        next_number += 1
             except BaseException as error:
                 if failure is None:
                     failure = error
-        if unread:
+            responses = [item for item in responses
+                         if (directory / "msgs" / item[2].filename()).exists()]
+            if not responses:
+                pending.unlink(missing_ok=True)
+                if failure is not None:
+                    raise failure
+            updates = []
+            if responses:
+                for target, reply, response in responses:
+                    updates.append((directory / "sessions" / target, reply.session_id + "\n" if reply.session_id else None))
+                if not saved_cwd:
+                    updates.append((directory / "cwd", str(cwd) + "\n"))
+                for target, reply, response in responses:
+                    updates.append((directory / "seen" / target, str(request.number) + "\n"))
+                updates += [
+                    (directory / "last_to" / sender, ",".join(targets) + "\n"),
+                    (directory / "read" / sender, str(responses[-1][2].number) + "\n"),
+                ]
+            for path, value in updates:
+                try:
+                    if value is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(path, value.encode("utf-8"))
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+        finally:
+            try:
+                if previous_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        if responses and unread:
             sys.stdout.write("== #{} new since you last looked ==\n".format(tag))
             for entry in unread:
                 sys.stdout.write(entry.formatted())
-        sys.stdout.write(
-            "== #{} reply from {} [{}] (session {}) ==\n".format(
-                tag, target, response.number, reply.session_id or "none"
+        for target, reply, response in responses:
+            sys.stdout.write(
+                "== #{} reply from {} [{}] (session {}) ==\n".format(
+                    tag, target, response.number, reply.session_id or "none"
+                )
             )
-        )
-        sys.stdout.write(reply.text)
-        if not reply.text.endswith("\n"):
-            sys.stdout.write("\n")
+            sys.stdout.write(reply.text)
+            if not reply.text.endswith("\n"):
+                sys.stdout.write("\n")
         sys.stdout.flush()
+        for target, (reply, error) in zip(targets, results):
+            if error is not None:
+                print("== #{} {} failed: {} ==".format(tag, target, error), file=sys.stderr)
+                tail = getattr(error, "stderr_tail", "")
+                if tail:
+                    sys.stderr.write(tail + ("" if tail.endswith("\n") else "\n"))
         if failure is not None:
             raise failure
+        return 1 if any(error is not None for reply, error in results) else 0
 
 
 def log_tag(args: argparse.Namespace, home: Path) -> None:
@@ -784,7 +943,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         config = load_config()
         home = Path(os.environ.get("BATON_HOME", "~/.baton")).expanduser().resolve()
         if args.command == "send":
-            send(args, home, config)
+            return send(args, home, config)
         elif args.command == "log":
             log_tag(args, home)
         elif args.command == "list":
@@ -820,13 +979,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def handle_termination(signum, frame) -> None:
+    for ignored in INTERRUPT_SIGNALS:
+        signal.signal(ignored, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
 if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(signum) != signal.SIG_IGN:
+    for signum in INTERRUPT_SIGNALS:
+        if signum == signal.SIGINT or signal.getsignal(signum) != signal.SIG_IGN:
             signal.signal(signum, handle_termination)
     sys.exit(main())

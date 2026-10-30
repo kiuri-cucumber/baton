@@ -295,7 +295,7 @@ class OpenCodeAdapterTests(IsolatedTest):
         self.assertIn("You may change files this time.", second["stdin"])
         self.assertNotIn(body, second["stdin"])
         self.assertEqual(self.value("sessions/opencode"), self.session)
-        self.assertEqual(self.value("seen/opencode"), "4")
+        self.assertEqual(self.value("seen/opencode"), "3")
 
     def test_new_write_then_continue_read_only_exact_argv(self):
         self.assert_ok(self.send(target="opencode", extra=("--write",)))
@@ -633,7 +633,7 @@ class OpenAIAdapterTests(IsolatedTest):
             "--- [3] claude → api ---\nSecond question.\n\n", prompt,
         )
         self.assertFalse(session.exists())
-        self.assertEqual(self.value("seen/api"), "4")
+        self.assertEqual(self.value("seen/api"), "3")
         self.assertEqual(self.value("read/claude"), "4")
         self.assertEqual(self.value("last_to/claude"), "api")
 
@@ -673,6 +673,7 @@ class OpenAIAdapterTests(IsolatedTest):
         self.assert_key_absent(result)
 
 
+
 class ConversationTests(IsolatedTest):
     def test_new_session_prompt_exact_text(self):
         body = "Please inspect the lock.\n"
@@ -704,7 +705,7 @@ class ConversationTests(IsolatedTest):
         self.assertIn("--- [3] claude → codex ---\nFollow-up question.\n\n", prompt)
         self.assertNotIn("Original question.", prompt)
         self.assertNotIn("A canned reply.", prompt)
-        self.assertEqual(self.value("seen/codex"), "4")
+        self.assertEqual(self.value("seen/codex"), "3")
         self.assertEqual(self.value("read/claude"), "4")
         self.assertFalse((self.state / "topic" / "read" / "codex").exists())
 
@@ -720,8 +721,8 @@ class ConversationTests(IsolatedTest):
         self.assertIn("--- [1] claude → codex ---\nFirst question.", unread_second)
         self.assertIn("--- [2] codex → claude ---\nFirst answer.", unread_second)
         self.assertNotIn("--- [3]", unread_second)
-        self.assertEqual(self.value("seen/codex"), "2")
-        self.assertEqual(self.value("seen/claude"), "4")
+        self.assertEqual(self.value("seen/codex"), "1")
+        self.assertEqual(self.value("seen/claude"), "3")
         self.assertEqual(self.value("read/claude"), "2")
         self.assertEqual(self.value("read/codex"), "4")
         third = self.send("Third question.")
@@ -735,7 +736,7 @@ class ConversationTests(IsolatedTest):
             self.assertIn("--- [{}]".format(number), prompt)
         self.assertNotIn("--- [1]", prompt)
         self.assertNotIn("--- [2]", prompt)
-        self.assertEqual(self.value("seen/codex"), "6")
+        self.assertEqual(self.value("seen/codex"), "5")
         self.assertEqual(self.value("read/claude"), "6")
         fourth = self.send("Fourth question.")
         self.assert_ok(fourth)
@@ -823,11 +824,12 @@ class ConversationTests(IsolatedTest):
         self.assertFalse(self.state.exists())
         self.assertEqual(self.calls(), [])
 
-    def test_same_seat_and_fan_out_are_rejected(self):
+    def test_invalid_target_lists_are_rejected(self):
         self.write_config({"seats": {"reviewer": {"adapter": "codex"}}})
         self.assert_failed(self.send(target="claude"), "--to must not include the --from seat")
-        self.assert_failed(self.send(target="codex,reviewer"), "fan-out not implemented yet")
-        self.assert_failed(self.send(target="codex", extra=("--to", "reviewer")), "fan-out not implemented yet")
+        self.assert_failed(self.send(target="codex,claude"), "--to must not include the --from seat")
+        self.assert_failed(self.send(target="codex,codex"), "Duplicate seats")
+        self.assert_failed(self.send(target="codex", extra=("--to", "codex")), "Duplicate seats")
         self.assert_failed(self.send(target="codex,,reviewer"), "comma-separated list")
         self.assertEqual(self.calls(), [])
         self.assertFalse(self.state.exists())
@@ -891,6 +893,474 @@ class ConversationTests(IsolatedTest):
         self.assert_ok(result)
         self.assertLess(result.stdout.index("--- [9999]"), result.stdout.index("--- [10000]"))
         self.assertEqual(self.value("read/claude"), "10001")
+
+
+class FanOutTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.seats = {
+            "a": {"adapter": "codex", "env": {"BATON_FAKE_REPLY": "Answer from a.\n"}},
+            "b": {"adapter": "claude", "env": {"BATON_FAKE_REPLY": "Answer from b.\n"}},
+        }
+        self.write_config({"seats": self.seats})
+
+    def test_order_independent_prompts_and_default_next_round(self):
+        self.seats["a"]["env"]["BATON_FAKE_DELAY"] = "0.2"
+        self.write_config({"seats": self.seats})
+        result = self.send(target="a,b")
+        self.assert_ok(result)
+        self.assertEqual([path.name for path in self.entries()], [
+            "0001-claude-a+b.md", "0002-a-claude.md", "0003-b-claude.md",
+        ])
+        self.assertEqual([path.read_text(encoding="utf-8") for path in self.entries()], [
+            "A question.\n", "Answer from a.\n", "Answer from b.\n",
+        ])
+        self.assertEqual(result.stdout, (
+            "== #topic reply from a [2] (session {}) ==\nAnswer from a.\n"
+            "== #topic reply from b [3] (session {}) ==\nAnswer from b.\n"
+        ).format(self.session, self.value("sessions/b")))
+        for call in self.calls():
+            self.assertIn("Reply to the last entry [1].", call["stdin"])
+            self.assertIn("--- [1] claude → a+b ---\nA question.\n", call["stdin"])
+            self.assertNotIn("Answer from a.", call["stdin"])
+            self.assertNotIn("Answer from b.", call["stdin"])
+        self.assertEqual(self.value("last_to/claude"), "a,b")
+        self.assertEqual(self.value("read/claude"), "3")
+        for target in ("a", "b"):
+            self.assertEqual(self.value("seen/" + target), "1")
+
+        result = self.send("Next question.\n", target=None)
+        self.assert_ok(result)
+        for call in self.calls()[2:]:
+            self.assertTrue(call["stdin"].startswith("baton, continued (#topic)."))
+            own, peer = (2, 3) if call["agent"] == "codex" else (3, 2)
+            self.assertNotIn("--- [{}]".format(own), call["stdin"])
+            self.assertIn("--- [{}]".format(peer), call["stdin"])
+            self.assertIn("Reply to the last entry [4].", call["stdin"])
+            self.assertNotIn("--- [1]", call["stdin"])
+        self.assertEqual([path.name for path in self.entries()[3:]], [
+            "0004-claude-a+b.md", "0005-a-claude.md", "0006-b-claude.md",
+        ])
+        self.assertNotIn("new since you last looked", result.stdout)
+        self.assertEqual(self.value("read/claude"), "6")
+        self.assert_no_temporary_files()
+
+    def test_fan_out_then_single_then_fan_out_delivers_all_unseen_entries(self):
+        self.assert_ok(self.send("First question.\n", target="a,b"))
+        self.assert_ok(self.send("Single question.\n", target="a"))
+        self.assertEqual(self.value("seen/a"), "4")
+        self.assertEqual(self.value("seen/b"), "1")
+        self.assert_ok(self.send("Last question.\n", target="a,b"))
+        calls = self.calls()
+        prompts = [(calls[2]["stdin"], {3, 4}, 4)]
+        for call in calls[3:]:
+            expected = {6} if call["agent"] == "codex" else {2, 4, 5, 6}
+            prompts.append((call["stdin"], expected, 6))
+        for prompt, expected, last in prompts:
+            with self.subTest(expected=expected):
+                self.assertIn("Reply to the last entry [{}].".format(last), prompt)
+                for number in range(1, last + 1):
+                    self.assertEqual("--- [{}]".format(number) in prompt, number in expected)
+        self.assertEqual(len(self.entries()), 8)
+        self.assertEqual(self.value("read/claude"), "8")
+        for target in ("a", "b"):
+            self.assertEqual(self.value("seen/" + target), "6")
+
+    def test_write_with_multiple_targets_is_rejected(self):
+        for target, extra in (("a,b", ()), ("a", ("--to", "b"))):
+            with self.subTest(target=target):
+                self.assert_failed(self.send(target=target, extra=extra + ("--write",)),
+                                   "--write requires exactly one target")
+                self.assertEqual(self.calls(), [])
+                self.assertFalse(self.state.exists())
+        self.assert_ok(self.send(target="a,b"))
+        before = [path.read_bytes() for path in self.entries()]
+        self.assert_failed(self.send(target=None, extra=("--write",)),
+                           "--write requires exactly one target")
+        self.assertEqual([path.read_bytes() for path in self.entries()], before)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_two_one_second_targets_run_concurrently_with_repeated_to(self):
+        start = time.monotonic()
+        result = self.send(target="a", extra=("--to", "b"), env={"BATON_FAKE_DELAY": "1"})
+        elapsed = time.monotonic() - start
+        self.assert_ok(result)
+        self.assertLess(elapsed, 1.8)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.value("last_to/claude"), "a,b")
+
+    def test_mixed_api_and_cli_without_sockets(self):
+        script = runpy.run_path(str(BATON))
+        self.seats["api"] = {
+            "adapter": "openai", "base_url": "https://example.invalid/v1",
+            "model": uuid.uuid4().hex,
+        }
+        self.write_config({"seats": self.seats})
+        calls = []
+
+        def respond(request, timeout):
+            calls.append(json.loads(request.data))
+            response = io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": "An API reply.\n"}}],
+            }).encode("utf-8"))
+            response.status = 200
+            return response
+
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.object(script["urllib"].request, "urlopen", side_effect=respond), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            args = ["send", "--from", "claude", "--tag", "topic", "--note", "A question.",
+                    "--cwd", str(self.work)]
+            self.assertEqual(script["main"](args + ["--to", "api,a"]), 0, stderr.getvalue())
+            self.assertEqual(script["main"](args), 0, stderr.getvalue())
+        first, second = [call["messages"][0]["content"] for call in calls]
+        self.assertNotIn("Answer from a.", first)
+        self.assertNotIn("An API reply.", self.calls()[0]["stdin"])
+        self.assertIn("--- [1]", second)
+        self.assertIn("--- [3] a → claude ---\nAnswer from a.\n", second)
+        self.assertIn("--- [2] api → claude ---\nAn API reply.\n", self.calls()[1]["stdin"])
+        self.assertIn("You cannot read files or run commands; answer from this log.", second)
+        self.assertTrue(second.startswith("[baton #topic]"))
+        self.assertTrue(self.calls()[1]["stdin"].startswith("baton, continued (#topic)."))
+        self.assertLess(stdout.getvalue().index("reply from api"), stdout.getvalue().index("reply from a ["))
+        self.assertFalse((self.state / "topic" / "sessions" / "api").exists())
+        self.assertEqual(self.value("seen/api"), "4")
+        self.assertEqual(self.value("seen/a"), "4")
+        self.assertEqual(self.value("read/claude"), "6")
+
+    def test_interrupt_does_not_wait_for_blocking_api(self):
+        script = runpy.run_path(str(BATON))
+        self.seats["api"] = {
+            "adapter": "openai", "base_url": "https://example.invalid/v1",
+            "model": uuid.uuid4().hex,
+        }
+        self.write_config({"seats": self.seats})
+        received, release, stopped = threading.Event(), threading.Event(), threading.Event()
+
+        def respond(request, timeout):
+            received.set()
+            release.wait(10)
+            response = io.BytesIO(b'{"choices":[{"message":{"content":"Late reply."}}]}')
+            response.status = 200
+            return response
+
+        def interrupt():
+            if received.wait(5):
+                deadline = time.monotonic() + 5
+                while not stopped.is_set() and time.monotonic() < deadline:
+                    if self.calls():
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        return
+                    time.sleep(0.02)
+
+        handlers = {signum: signal.getsignal(signum) for signum in script["INTERRUPT_SIGNALS"]}
+        signal.signal(signal.SIGTERM, script["handle_termination"])
+        interrupter = threading.Thread(target=interrupt)
+        try:
+            with mock.patch.dict(os.environ, self.environment({"BATON_FAKE_DELAY": "60"}), clear=True), \
+                    mock.patch.object(script["urllib"].request, "urlopen", side_effect=respond), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                interrupter.start()
+                start = time.monotonic()
+                status = script["main"]([
+                    "send", "--from", "claude", "--to", "api,a", "--tag", "topic",
+                    "--note", "A question.", "--cwd", str(self.work),
+                ])
+                self.assertLess(time.monotonic() - start, 3)
+                self.assertEqual(status, 1, stderr.getvalue())
+                self.assertIn("interrupted", stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(len(self.calls()), 1)
+                self.assert_clean_failure()
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(self.calls()[0]["pid"], 0)
+        finally:
+            stopped.set()
+            release.set()
+            interrupter.join(timeout=5)
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+
+    def test_partial_failure_keeps_success_and_failed_seats_state(self):
+        for failed, successful in (("a", "b"), ("b", "a")):
+            with self.subTest(failed=failed):
+                self.write_config({"seats": self.seats})
+                self.assert_ok(self.send(target="a,b", tag=failed))
+                before = [self.value(folder + "/" + failed, tag=failed)
+                          for folder in ("sessions", "seen")]
+                self.seats[failed]["env"].update(
+                    BATON_FAKE_EXIT="7", BATON_FAKE_STDERR="Failure detail.\n",
+                )
+                self.write_config({"seats": self.seats})
+                result = self.send(target=None, tag=failed)
+                self.assert_failed(result, "== #{} {} failed: ".format(failed, failed))
+                self.assertIn("exited with status 7", result.stderr)
+                self.assertTrue(result.stderr.endswith("Failure detail.\n"))
+                self.assertIn("reply from {} [5]".format(successful), result.stdout)
+                self.assertNotIn("reply from " + failed, result.stdout)
+                self.assertEqual([path.name for path in self.entries(failed)[3:]], [
+                    "0004-claude-a+b.md", "0005-{}-claude.md".format(successful),
+                ])
+                self.assertEqual([self.value(folder + "/" + failed, tag=failed)
+                                  for folder in ("sessions", "seen")], before)
+                self.assertEqual(self.value("seen/" + successful, tag=failed), "4")
+                self.assertEqual(self.value("read/claude", tag=failed), "5")
+                self.assertEqual(self.value("last_to/claude", tag=failed), "a,b")
+                self.assertFalse((self.state / failed / ".lock").exists())
+                self.seats[failed]["env"].pop("BATON_FAKE_EXIT")
+                self.seats[failed]["env"].pop("BATON_FAKE_STDERR")
+
+    def test_all_fail_removes_request_and_preserves_prior_state(self):
+        result = self.send(target="a,b", env={"BATON_FAKE_EXIT": "3"})
+        self.assert_failed(result, "== #topic a failed: ")
+        self.assertIn("== #topic b failed: ", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assert_clean_failure()
+        self.assert_ok(self.send(target="a,b"))
+        before = {path.relative_to(self.state): path.read_bytes()
+                  for path in self.state.rglob("*") if path.is_file()}
+        self.assert_failed(self.send(target=None, env={"BATON_FAKE_EXIT": "3"}), "a failed:")
+        self.assertEqual({path.relative_to(self.state): path.read_bytes()
+                          for path in self.state.rglob("*") if path.is_file()}, before)
+        self.assertFalse((self.state / "topic" / ".lock").exists())
+
+    def test_signals_kill_both_children_and_discard_received_replies(self):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for a_delay in ("60", "0"):
+                with self.subTest(signal=signum, a_delay=a_delay):
+                    self.seats["a"]["env"]["BATON_FAKE_DELAY"] = a_delay
+                    self.seats["b"]["env"]["BATON_FAKE_DELAY"] = "60"
+                    self.write_config({"seats": self.seats})
+                    count = len(self.calls())
+                    process = subprocess.Popen(
+                        [sys.executable, str(BATON), "send", "--from", "claude", "--to", "a,b",
+                         "--tag", "topic", "--body", "-"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        cwd=str(self.work), env=self.environment(), start_new_session=True,
+                    )
+                    try:
+                        process.stdin.write(b"An interrupted question.\n")
+                        process.stdin.close()
+                        process.stdin = None
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            ready = len(self.calls()) == count + 2
+                            if a_delay == "0":
+                                ready = ready and (self.state / "topic" / ".stderr.a.log").exists()
+                            if ready or process.poll() is not None:
+                                break
+                            time.sleep(0.02)
+                        self.assertTrue(ready)
+                        self.assertEqual(len(self.entries()), 1)
+                        self.assertEqual(self.value(".lock/pid"), str(process.pid))
+                        os.kill(process.pid, signum)
+                        stdout, stderr = process.communicate(timeout=5)
+                        self.assertEqual(process.returncode, 1, stderr.decode("utf-8"))
+                        self.assertIn(b"interrupted", stderr)
+                        self.assertEqual(stdout, b"")
+                        self.assert_clean_failure()
+                        for call in self.calls()[count:]:
+                            with self.assertRaises(ProcessLookupError):
+                                os.kill(call["pid"], 0)
+                    finally:
+                        if process.poll() is None:
+                            os.kill(process.pid, signal.SIGINT)
+                            process.communicate(timeout=5)
+                    for path in (self.state / "topic").glob(".stderr.*.log"):
+                        path.unlink()
+
+    def test_second_signal_during_cleanup_still_kills_every_child(self):
+        marker = self.root / "killing"
+        launcher = (
+            "import os, runpy, sys, threading, time\n"
+            "from pathlib import Path\n"
+            "marker = Path(sys.argv[2])\n"
+            "killpg = os.killpg\n"
+            "def slow_kill(pid, signum):\n"
+            "    if threading.current_thread() is threading.main_thread():\n"
+            "        marker.touch()\n"
+            "        time.sleep(0.2)\n"
+            "    killpg(pid, signum)\n"
+            "os.killpg = slow_kill\n"
+            "sys.argv = [sys.argv[1]] + sys.argv[3:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        for first, second in ((signal.SIGINT, signal.SIGTERM),
+                              (signal.SIGTERM, signal.SIGHUP),
+                              (signal.SIGHUP, signal.SIGINT)):
+            with self.subTest(first=first, second=second):
+                marker.unlink(missing_ok=True)
+                count = len(self.calls())
+                process = subprocess.Popen(
+                    [sys.executable, "-c", launcher, str(BATON), str(marker), "send",
+                     "--from", "claude", "--to", "a,b", "--tag", "topic", "--body", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cwd=str(self.work), env=self.environment({"BATON_FAKE_DELAY": "60"}),
+                    start_new_session=True,
+                )
+                try:
+                    process.stdin.write(b"An interrupted question.\n")
+                    process.stdin.close()
+                    process.stdin = None
+                    deadline = time.monotonic() + 5
+                    while len(self.calls()) < count + 2 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertEqual(len(self.calls()), count + 2)
+                    start = time.monotonic()
+                    os.kill(process.pid, first)
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(marker.exists())
+                    os.kill(process.pid, second)
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertLess(time.monotonic() - start, 3)
+                    self.assertEqual(process.returncode, 1, stderr.decode("utf-8"))
+                    self.assertIn(b"interrupted", stderr)
+                    self.assertEqual(stdout, b"")
+                    self.assert_clean_failure()
+                    for call in self.calls()[count:]:
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(call["pid"], 0)
+                finally:
+                    for call in self.calls()[count:]:
+                        try:
+                            os.killpg(call["pid"], signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=5)
+
+    def test_interrupt_after_first_reply_commit_finishes_remaining_commit(self):
+        for targets in ("a", "a,b"):
+            for hook in ("write", "exists"):
+                with self.subTest(targets=targets, hook=hook):
+                    script = runpy.run_path(str(BATON))
+                    atomic_write, exists = script["atomic_write"], Path.exists
+                    tag = targets.replace(",", "_") + "_" + hook
+                    interrupted = False
+
+                    def interrupt_after_reply(path, data):
+                        atomic_write(path, data)
+                        if hook == "write" and path.name == "0002-a-claude.md":
+                            raise KeyboardInterrupt
+
+                    def interrupt_before_bookkeeping(path):
+                        nonlocal interrupted
+                        if hook == "exists" and path.name == "0002-a-claude.md" \
+                                and exists(path) and not interrupted:
+                            interrupted = True
+                            raise KeyboardInterrupt
+                        return exists(path)
+
+                    with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                            mock.patch.dict(script["send"].__globals__, {"atomic_write": interrupt_after_reply}), \
+                            mock.patch.object(Path, "exists", interrupt_before_bookkeeping), \
+                            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        status = script["main"]([
+                            "send", "--from", "claude", "--to", targets, "--tag", tag,
+                            "--note", "A question.", "--cwd", str(self.work),
+                        ])
+                    self.assertEqual(status, 1)
+                    self.assertIn("interrupted", stderr.getvalue())
+                    self.assertEqual(len(self.entries(tag)), 1 + len(targets.split(",")))
+                    self.assertEqual(self.entries(tag)[0].name, "0001-claude-{}.md".format(targets.replace(",", "+")))
+                    self.assertEqual(self.value("read/claude", tag), str(len(self.entries(tag))))
+                    self.assertEqual(self.value("last_to/claude", tag), targets)
+                    self.assertEqual(self.value("cwd", tag), str(self.work))
+                    for number, target in enumerate(targets.split(","), 2):
+                        self.assertIn("reply from {} [{}]".format(target, number), stdout.getvalue())
+                        self.assertTrue(self.value("sessions/" + target, tag))
+                        self.assertEqual(self.value("seen/" + target, tag), "1")
+                    self.assertFalse((self.state / tag / ".lock").exists())
+
+    def test_signal_after_reply_is_deferred_until_cursors_finish(self):
+        script = runpy.run_path(str(BATON))
+        atomic_write = script["atomic_write"]
+        signals = script["INTERRUPT_SIGNALS"]
+        handlers = {signum: signal.getsignal(signum) for signum in signals}
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        checked = []
+
+        def interrupt_after_reply(path, data):
+            atomic_write(path, data)
+            if path.name == "0002-a-claude.md":
+                os.kill(os.getpid(), signal.SIGTERM)
+            elif path.name != "cwd" and path.parent.name not in ("sessions", "seen", "last_to", "read"):
+                return
+            self.assertTrue(set(signals) <= signal.pthread_sigmask(signal.SIG_BLOCK, []))
+            self.assertIn(signal.SIGTERM, signal.sigpending())
+            checked.append(path.relative_to(self.state / "topic").as_posix())
+
+        try:
+            for signum in signals:
+                signal.signal(signum, script["handle_termination"])
+            with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                    mock.patch.dict(script["send"].__globals__, {"atomic_write": interrupt_after_reply}), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                status = script["main"]([
+                    "send", "--from", "claude", "--to", "a,b", "--tag", "topic",
+                    "--note", "A question.", "--cwd", str(self.work),
+                ])
+            self.assertEqual(status, 1, stderr.getvalue())
+            self.assertIn("interrupted", stderr.getvalue())
+            self.assertIn("reply from b [3]", stdout.getvalue())
+            self.assertEqual(checked[-1], "read/claude")
+            self.assertEqual(self.value("read/claude"), "3")
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), previous_mask)
+            self.assertFalse((self.state / "topic" / ".lock").exists())
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+
+    def test_reply_write_failures_try_remaining_targets_and_report_first_error(self):
+        for failures in (("a",), ("a", "b")):
+            with self.subTest(failures=failures):
+                script = runpy.run_path(str(BATON))
+                atomic_write = script["atomic_write"]
+                tag = "_".join(failures)
+                attempted = []
+
+                def fail_reply(path, data):
+                    if path.parent.name == "msgs" and path.name.endswith(("-a-claude.md", "-b-claude.md")):
+                        target = path.name.split("-")[1]
+                        attempted.append(target)
+                        if target in failures:
+                            raise OSError("Fake write failure for " + target)
+                    atomic_write(path, data)
+
+                with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                        mock.patch.dict(script["send"].__globals__, {"atomic_write": fail_reply}), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                        mock.patch.object(stdout, "close"), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    status = script["main"]([
+                        "send", "--from", "claude", "--to", "a,b", "--tag", tag,
+                        "--note", "A question.", "--cwd", str(self.work),
+                    ])
+                self.assertEqual(status, 1)
+                self.assertEqual(attempted, ["a", "b"])
+                self.assertIn("Fake write failure for a", stderr.getvalue())
+                self.assertNotIn("Fake write failure for b", stderr.getvalue())
+                if len(failures) == 2:
+                    self.assert_clean_failure(tag)
+                else:
+                    self.assertEqual([path.name for path in self.entries(tag)], [
+                        "0001-claude-a+b.md", "0002-b-claude.md",
+                    ])
+                    self.assertIn("reply from b [2]", stdout.getvalue())
+                    self.assertNotIn("reply from a", stdout.getvalue())
+                    self.assertEqual(self.value("read/claude", tag), "2")
+                    self.assertEqual(self.value("seen/b", tag), "1")
+                    self.assertTrue(self.value("sessions/b", tag))
+                    self.assertEqual(self.value("last_to/claude", tag), "a,b")
+                    self.assertEqual(self.value("cwd", tag), str(self.work))
+                    self.assertFalse((self.state / tag / "seen" / "a").exists())
+                    self.assertFalse((self.state / tag / ".lock").exists())
 
 
 class GuardTests(IsolatedTest):
@@ -1108,6 +1578,35 @@ class FailureTests(IsolatedTest):
                 killpg.assert_called_once_with(self.calls()[-1]["pid"], signal.SIGKILL)
                 self.assert_no_temporary_files()
 
+    def test_child_kill_loop_continues_after_error(self):
+        script = runpy.run_path(str(BATON))
+        children = script["ChildProcesses"]()
+        children.processes.update((object(), object()))
+        with mock.patch.dict(script["run_targets"].__globals__, {
+            "kill_group": mock.Mock(side_effect=[OSError("Fake kill failure"), None]),
+        }):
+            children.stop()
+            self.assertEqual(script["run_targets"].__globals__["kill_group"].call_count, 2)
+        self.assertTrue(children.stopped)
+
+    def test_child_removed_under_lock_before_reaping(self):
+        script = runpy.run_path(str(BATON))
+        children = script["ChildProcesses"]()
+        process = mock.Mock()
+        children.processes.add(process)
+        polls = []
+
+        def poll():
+            self.assertTrue(children.lock.locked())
+            self.assertNotIn(process, children.processes)
+            polls.append(None)
+            return None if len(polls) == 1 else 0
+
+        process.poll.side_effect = poll
+        children.wait(process, 1)
+        self.assertEqual(len(polls), 2)
+        self.assertNotIn(process, children.processes)
+
     def test_ctrl_c_cleans_pending_lock_and_child_for_both_adapters(self):
         self.check_signal_cleanup(signal.SIGINT)
 
@@ -1205,7 +1704,7 @@ class FailureTests(IsolatedTest):
         self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "A canned reply.\n")
         self.assertFalse((self.state / "topic" / ".lock").exists())
         self.assertEqual(self.value("sessions/codex"), self.session)
-        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("seen/codex"), "1")
         self.assertEqual(self.value("read/claude"), "2")
         self.assertEqual(self.value("cwd"), str(self.work))
         self.assertEqual(result.stdout, (
@@ -1278,7 +1777,7 @@ class FailureTests(IsolatedTest):
         self.assertEqual(len(self.entries()), 2)
         self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), "A canned reply.\n")
         self.assertEqual(self.value("sessions/codex"), self.session)
-        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("seen/codex"), "1")
         self.assertEqual(self.value("read/claude"), "2")
         self.assertEqual(self.value("last_to/claude"), "codex")
         self.assertEqual(self.value("cwd"), str(self.work))
@@ -1321,7 +1820,7 @@ class FailureTests(IsolatedTest):
         self.assertEqual(result.returncode, 1, result.stderr.decode("utf-8"))
         self.assertNotIn(b"Exception ignored", result.stderr)
         self.assertEqual(len(self.entries()), 2)
-        self.assertEqual(self.value("seen/codex"), "2")
+        self.assertEqual(self.value("seen/codex"), "1")
         self.assertEqual(self.value("read/claude"), "2")
         self.assertFalse((self.state / "topic" / ".lock").exists())
         self.assertIn("A canned reply.", self.cli("log", "topic").stdout)
@@ -1482,7 +1981,7 @@ class ConfigAndCommandTests(IsolatedTest):
         self.assertFalse((self.state / "topic" / "sessions" / "codex").exists())
         self.assertFalse((self.state / "topic" / "seen" / "codex").exists())
         self.assertEqual(self.value("sessions/claude"), claude_session)
-        self.assertEqual(self.value("seen/claude"), "4")
+        self.assertEqual(self.value("seen/claude"), "3")
         self.assertEqual(self.value("read/claude"), "2")
         self.assertEqual(self.value("last_to/claude"), "codex")
         self.assertEqual(self.value("cwd"), str(self.work))
