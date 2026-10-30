@@ -20,9 +20,15 @@ def main():
         "pid": os.getpid(),
         "env": {
             name: os.environ.get(name)
-            for name in ("BATON_ACTIVE", "CLAUDECODE", "BATON_TEST_ENV")
+            for name in ("BATON_ACTIVE", "CLAUDECODE", "BATON_TEST_ENV", "DSH_PERMISSION_MODE")
         },
     }
+    if agent == "dsh":
+        record["executable"] = sys.argv[0]
+        record["patches"] = [
+            {"path": args[index + 1], "text": Path(args[index + 1]).read_text(encoding="utf-8")}
+            for index, arg in enumerate(args) if arg == "--patch"
+        ]
     helper_mode = os.environ.get("BATON_FAKE_HELPER")
     if helper_mode:
         helper = subprocess.Popen(
@@ -37,7 +43,7 @@ def main():
     sys.stderr.flush()
     time.sleep(float(os.environ.get("BATON_FAKE_DELAY", "0")))
     exit_code = int(os.environ.get("BATON_FAKE_EXIT", "0"))
-    if exit_code and agent != "opencode":
+    if exit_code and agent not in ("opencode", "dsh"):
         return exit_code
     reply = os.environ.get("BATON_FAKE_REPLY", "A canned reply.\n")
     if agent == "codex":
@@ -77,6 +83,29 @@ def main():
         emit("step-finish")
         if "BATON_FAKE_ERROR" in os.environ:
             emit("error", error={"type": "provider.no-route", "message": os.environ["BATON_FAKE_ERROR"]})
+    elif agent == "dsh":
+        def emit(event_type, **fields):
+            print(json.dumps(dict(type=event_type, **fields)))
+
+        if not os.environ.get("BATON_FAKE_NO_SESSION"):
+            session_id = args[args.index("--session-id") + 1] if "--session-id" in args else os.environ["BATON_FAKE_SESSION"]
+            emit("session", sessionId=session_id, cwd=os.getcwd())
+            if "BATON_FAKE_LATER_SESSION" in os.environ:
+                emit("session", sessionId=os.environ["BATON_FAKE_LATER_SESSION"])
+        emit("status", phase="turn_start", sessionId="ignore-this-non-session-id")
+        emit("status", phase="step_start")
+        emit("thinking", text="I will inspect the files.")
+        emit("text", text="Earlier narration.")
+        emit("tool_call", name="read")
+        emit("tool_result", text="A tool result.")
+        emit("status", phase="step_end")
+        emit("status", phase="turn_end")
+        if "BATON_FAKE_ERROR" in os.environ:
+            emit("error", message=os.environ["BATON_FAKE_ERROR"])
+        if "BATON_FAKE_EARLIER_FINAL" in os.environ:
+            emit("final", text=os.environ["BATON_FAKE_EARLIER_FINAL"])
+        if not os.environ.get("BATON_FAKE_NO_OUTPUT"):
+            emit("final", text=reply)
     else:
         sys.stdout.buffer.write(reply.encode("utf-8"))
     return exit_code

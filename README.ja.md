@@ -4,7 +4,7 @@ English: [README.md](README.md)
 
 名前を付けて続けられる会話（タグ）で、AIの開発支援エージェント間に依頼を渡します。
 CLIで動く参加者は、それぞれ自分の会話を保持します。やり取りの記録は通常のファイルで共有します。
-Claude Code、Codex、OpenCode、OpenAI互換APIに対応しています。複数の相手へ同時に送信できます。
+Claude Code、Codex、OpenCode、DeepSeek Harness、OpenAI互換APIに対応しています。複数の相手へ同時に送信できます。
 Python 3.9以上が必要です。CLIで動く参加者を使うには、対応するCLIを`PATH`に置いてください。
 Pythonの追加パッケージは不要です。
 macOSとLinuxで動作します。
@@ -41,13 +41,12 @@ OpenCodeの配置先は`XDG_CONFIG_HOME`に従います。
     "deepseek": {"adapter": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
     "ds_api":   {"adapter": "openai", "base_url": "https://api.deepseek.com/v1",
                  "model": "deepseek-v4.1-flash", "key_env": "DEEPSEEK_API_KEY"},
-    "dsh":      {"adapter": "dsh", "patches": ["/path/to/go.patch.yml"]}
+    "dsh":      {"adapter": "dsh", "patches": ["~/dsh/go.patch.yml"]}
   },
   "timeout_sec": 1800
 }
 ```
 
-dshへの接続は今後対応する予定です。現在は送信するとエラーになります。
 参加者には、`extra_args`（CLIの引数に追加する文字列）、`env`（子プロセスの環境変数の上書き）、
 Codexの`service_tier`も設定できます。
 `--model`と`--effort`は、その送信に限り参加者の設定を上書きします。
@@ -55,6 +54,28 @@ Codexの`service_tier`も設定できます。
 その値が、保存する設定に展開されることはありません。
 参加者名にはASCIIの英字、数字、アンダースコアを使えます（`[A-Za-z0-9_]+`）。
 `baton seats`は環境変数の名前だけを表示し、値は表示しません。
+
+## DeepSeek Harness（dsh）
+
+```sh
+npm i -g @deepseek-ai/dsh
+```
+
+使うdshパッチファイルを参加者の設定に指定します。
+
+```json
+"dsh": {"adapter": "dsh", "patches": ["~/dsh/provider.patch.yml", "~/dsh/model.patch.yml"]}
+```
+
+パッチは指定した順に読み込み、パスの`~`を展開します。`command`には実行ファイルの文字列か
+引数のリストを指定できます（標準値は`"dsh"`）。`profile`の標準値は`"headless"`です。
+`model`、`provider`、`effort`のいずれかを指定する場合、`provider`と`model`が両方必要です。
+batonがモデル設定用の一時パッチを最後に追加します。指定がなければ、パッチ側のモデル設定を使います。
+
+読み取り専用では書き込みを拒否します。`--write`では、タグの作業ディレクトリを範囲とする
+サンドボックスで動作します。`DSH_PERMISSION_MODE`は、参加者の`env`よりbatonの指定を優先します。
+会話はdsh自身のホームディレクトリに保存されます。batonはタグごとに会話IDを保持し、
+タグの作業ディレクトリから会話を再開します。
 
 ## OpenCode
 

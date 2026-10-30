@@ -4,9 +4,9 @@
 
 Pass requests between AI coding agents in named, persistent conversations
 (tags). CLI seats keep their own agent sessions; everyone shares a plain-file
-log. Supports Claude Code, Codex, OpenCode, and OpenAI-compatible APIs, with
-concurrent sends to multiple targets. Requires Python 3.9+; CLI seats need
-the target CLI on `PATH`.
+log. Supports Claude Code, Codex, OpenCode, DeepSeek Harness, and
+OpenAI-compatible APIs, with concurrent sends to multiple targets. Requires
+Python 3.9+; CLI seats need the target CLI on `PATH`.
 No Python packages are needed.
 Works on macOS and Linux.
 
@@ -43,13 +43,12 @@ over built-in options by key. Example from [DESIGN.md](DESIGN.md):
     "deepseek": {"adapter": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
     "ds_api":   {"adapter": "openai", "base_url": "https://api.deepseek.com/v1",
                  "model": "deepseek-v4.1-flash", "key_env": "DEEPSEEK_API_KEY"},
-    "dsh":      {"adapter": "dsh", "patches": ["/path/to/go.patch.yml"]}
+    "dsh":      {"adapter": "dsh", "patches": ["~/dsh/go.patch.yml"]}
   },
   "timeout_sec": 1800
 }
 ```
 
-The dsh adapter is planned; sending to it currently reports an error.
 Seats can also set `extra_args` (strings appended to CLI
 options), `env` (child environment overrides), and Codex `service_tier`.
 `--model` and `--effort` override seat options for one send. Never put secrets
@@ -57,6 +56,28 @@ in config; `key_env` names an environment variable for API adapters and
 is never expanded into stored options.
 Seat names allow ASCII letters, digits, and underscores (`[A-Za-z0-9_]+`).
 `baton seats` displays environment variable names, never their values.
+
+## DeepSeek Harness (dsh)
+
+```sh
+npm i -g @deepseek-ai/dsh
+```
+
+Add a seat using your dsh patch files:
+
+```json
+"dsh": {"adapter": "dsh", "patches": ["~/dsh/provider.patch.yml", "~/dsh/model.patch.yml"]}
+```
+
+Patches load in order, with `~` expanded. `command` accepts an executable string
+or argument list (default `"dsh"`); `profile` defaults to `"headless"`.
+If you set `model`, `provider`, or `effort`, both `provider` and `model` are
+required; baton adds a temporary model patch last. Otherwise, patches choose
+the model.
+
+Read mode rejects writes. `--write` is sandboxed to the tag's cwd. baton sets
+`DSH_PERMISSION_MODE` after seat `env` overrides. dsh stores sessions under its
+own home; baton keeps the session id per tag and resumes from the tag's cwd.
 
 ## OpenCode
 

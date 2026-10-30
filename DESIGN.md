@@ -127,7 +127,7 @@ Path: `$BATON_CONFIG`, else `$XDG_CONFIG_HOME/baton/config.json`, else
     "deepseek": {"adapter": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
     "ds_api":   {"adapter": "openai", "base_url": "https://api.deepseek.com/v1",
                  "model": "deepseek-v4.1-flash", "key_env": "DEEPSEEK_API_KEY"},
-    "dsh":      {"adapter": "dsh", "patches": ["/path/to/go.patch.yml"]}
+    "dsh":      {"adapter": "dsh", "patches": ["~/dsh/go.patch.yml"]}
   },
   "timeout_sec": 1800
 }
@@ -175,7 +175,7 @@ failure (tail 20 lines).
 | claude | `claude -p --output-format text --session-id UUID` | `claude -p … -r UUID` | uuid4 made by baton | `--permission-mode dontAsk --disallowedTools "Edit Write NotebookEdit"` | `--permission-mode acceptEdits` |
 | opencode | `opencode run --format json --agent plan --title "[baton #TAG] request from FROM" [-m M]`, prompt on stdin | `… --session SID` (no `--title`) | `sessionID` of the events | `--agent plan` | `--agent build --auto` |
 | openai | POST `{base_url}/chat/completions` via urllib, non-streaming | stateless: full log resent | none | text only | not supported: `--write` is an error |
-| dsh (stage 5) | headless `dsh --profile … --patch …`, JSON-RPC over stdio | session id | baton-made | TBD in stage 5 | |
+| dsh | `dsh --profile headless [--patch P]… --json -`, prompt on stdin | `… --session-id SID …` | `sessionId` of the first `session` event | env `DSH_PERMISSION_MODE=read-only` | env `DSH_PERMISSION_MODE=workspace-write` |
 
 - codex: `model` → `-m`, `effort` → `-c model_reasoning_effort="E"`, seat
   option `service_tier` → `-c service_tier="…"`.
@@ -199,6 +199,28 @@ failure (tail 20 lines).
   Timeout = `timeout_sec`. Since the model cannot read files, its prompt
   replaces the "Working directory" line with "You cannot read files or run
   commands; answer from this log."
+- dsh (DeepSeek Harness, `@deepseek-ai/dsh`): seat options `command`
+  (string or list of strings, default `"dsh"`), `profile` (default
+  `"headless"`), `patches` (list of paths, `~` expanded, each passed as
+  `--patch P` in order; a relative path resolves against the tag's cwd; a
+  missing file is an error naming it), `provider`.
+  Launcher flags (`--profile`, `--patch`) come before the app flags
+  (`--json`, `--session-id`, `-`). Output is JSON lines: the first
+  `{"type":"session","sessionId":…}` gives the session id; reply = the
+  `text` of the last `{"type":"final"}` event; any `{"type":"error"}` event
+  or a non-zero exit is a failure, its `message` goes into the error.
+  `model` / `effort` / `provider`: dsh replaces the whole
+  `agent-default-model` config, so when any of them is set baton writes a
+  temp patch `[{"id":"agent-default-model","config":{"provider":P,"model":M,
+  "reasoningEffort":E}}]` (effort omitted when unset) in the tag dir, passes
+  it as the last `--patch`, and removes it in `finally`; `model` without
+  `provider` (or `effort` without both) is an error "dsh model needs a
+  provider and a model". With none set, the patches decide the model.
+  `DSH_PERMISSION_MODE` set by baton overrides any value inherited or given
+  in seat `env`. Headless dsh has no approval answerer, so actions that need
+  approval are rejected (fail closed); write mode is sandboxed to the tag's
+  cwd. dsh may resume a session only from the cwd it was created in; baton
+  always runs it in the tag's cwd.
 - claude: `model` → `--model`, `effort` → `--effort`. `CLAUDECODE` is removed
   from the child env.
 - Every child runs with `cwd` = the tag's cwd and stdin = the prompt (except
@@ -310,7 +332,7 @@ its absolute path. `--open` then opens it with `open` (macOS) or `xdg-open`
 ## Tests
 
 `python3 -m unittest discover -s tests` with no network and no real agent
-CLIs. `tests/fakes/` holds fake `codex`, `claude`, `opencode` executables put
+CLIs. `tests/fakes/` holds fake `codex`, `claude`, `opencode`, `dsh` executables put
 first on `PATH`; they record argv/stdin/cwd/env to a file and print a canned
 reply (and session id) so tests can assert exact calls. Each test uses a temp
 `BATON_HOME` and `BATON_CONFIG`.

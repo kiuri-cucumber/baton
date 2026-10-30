@@ -116,7 +116,7 @@ class IsolatedTest(unittest.TestCase):
             self.assertEqual(list((self.state / tag / folder).glob("*")), [])
 
     def assert_no_temporary_files(self, tag="topic"):
-        for pattern in (".io-*", ".codex-*"):
+        for pattern in (".io-*", ".codex-*", ".dsh-*"):
             self.assertEqual(list((self.state / tag).glob(pattern)), [])
 
     def codex_argv(self, call, session=None, write=False, options=(), extra=()):
@@ -214,13 +214,15 @@ class AdapterTests(IsolatedTest):
         self.write_config({"seats": {
             name: {"adapter": name, "env": {
                 "CLAUDECODE": "nested", "BATON_ACTIVE": "", "BATON_TEST_ENV": "configured",
-            }} for name in ("claude", "codex", "opencode")
+            }} for name in ("claude", "codex", "opencode", "dsh")
         }})
-        for sender, target in (("claude", "codex"), ("codex", "claude"), ("claude", "opencode")):
+        for sender, target in (("claude", "codex"), ("codex", "claude"), ("claude", "opencode"),
+                               ("claude", "dsh")):
             with self.subTest(target=target):
                 self.assert_ok(self.send(sender=sender, target=target, env={"CLAUDECODE": "parent"}))
                 self.assertEqual(self.calls()[-1]["env"], {
                     "BATON_ACTIVE": "1", "CLAUDECODE": None, "BATON_TEST_ENV": "configured",
+                    "DSH_PERMISSION_MODE": "read-only" if target == "dsh" else self.env.get("DSH_PERMISSION_MODE"),
                 })
 
     def test_custom_seat_routes_through_its_adapter_and_keeps_own_session(self):
@@ -411,6 +413,225 @@ class OpenCodeAdapterTests(IsolatedTest):
         self.assert_no_temporary_files()
         self.assert_ok(self.send(target=None))
         self.assertEqual([path.name[:4] for path in self.entries()], ["0001", "0002", "0003", "0004"])
+
+
+class DshAdapterTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.session = "session-" + str(uuid.uuid4())
+        self.env["BATON_FAKE_SESSION"] = self.session
+        self.configure()
+
+    def configure(self, timeout=5, **options):
+        self.write_config({"seats": {"dsh": dict(adapter="dsh", **options)}, "timeout_sec": timeout})
+
+    def test_new_and_continued_argv_patch_order_expansion_and_session(self):
+        first_patch = self.home / "dsh" / "first patch.yml"
+        first_patch.parent.mkdir()
+        first_patch.write_text("[]\n", encoding="utf-8")
+        second_patch = self.work / "second.patch.json"
+        second_patch.write_text("[]", encoding="utf-8")
+        self.configure(patches=["~/dsh/first patch.yml", second_patch.name])
+        body = "First question.\nKeep this verbatim.\n"
+        self.assert_ok(self.send(body, target="dsh", env={
+            "BATON_FAKE_LATER_SESSION": "session-" + str(uuid.uuid4()),
+        }))
+        self.assertEqual(self.value("sessions/dsh"), self.session)
+        self.assert_ok(self.send("A follow-up.", target=None, cwd=self.root))
+        first, second = self.calls()
+        launcher = ["--profile", "headless", "--patch", str(first_patch), "--patch", second_patch.name]
+        self.assertEqual(first["agent"], "dsh")
+        self.assertEqual(first["argv"], launcher + ["--json", "-"])
+        self.assertEqual(second["argv"], launcher + ["--json", "--session-id", self.session, "-"])
+        for call in (first, second):
+            self.assertEqual(call["cwd"], str(self.work))
+        self.assertIn(body, first["stdin"])
+        self.assertTrue(second["stdin"].startswith("baton, continued (#topic)."))
+        self.assertNotIn(body, second["stdin"])
+        self.assertEqual(self.value("sessions/dsh"), self.session)
+        self.assertEqual(self.value("seen/dsh"), "3")
+        self.assertEqual(first_patch.read_text(encoding="utf-8"), "[]\n")
+        self.assertEqual(second_patch.read_text(encoding="utf-8"), "[]")
+        self.assert_no_temporary_files()
+
+    def test_permission_mode_overrides_inherited_and_seat_env_and_values_are_hidden(self):
+        value = "FAKE-" + uuid.uuid4().hex
+        self.configure(env={"DSH_PERMISSION_MODE": "danger-full-access", "BATON_TEST_ENV": value})
+        for extra, mode in (((), "read-only"), (("--write",), "workspace-write"), ((), "read-only")):
+            self.assert_ok(self.send(target="dsh", extra=extra, env={"DSH_PERMISSION_MODE": "danger-full-access"}))
+            call = self.calls()[-1]
+            self.assertEqual(call["env"]["DSH_PERMISSION_MODE"], mode)
+            self.assertEqual(call["env"]["BATON_TEST_ENV"], value)
+            self.assertIn("You may change files this time." if extra else "Do not change files.", call["stdin"])
+        seats = self.cli("seats")
+        self.assert_ok(seats)
+        self.assertIn('"env": ["BATON_TEST_ENV", "DSH_PERMISSION_MODE"]', seats.stdout)
+        self.assertNotIn(value, seats.stdout + seats.stderr)
+        self.assertNotIn("danger-full-access", seats.stdout + seats.stderr)
+
+    def test_model_patch_is_last_contains_complete_config_and_is_removed(self):
+        patch = self.root / "configured.patch.json"
+        patch.write_text("[]", encoding="utf-8")
+        provider, model, override = (uuid.uuid4().hex for _ in range(3))
+        for effort, extra, expected_model, expected_effort in (
+            (None, (), model, None), ("high", (), model, "high"),
+            ("high", ("--model", override, "--effort", "low"), override, "low"),
+        ):
+            options = dict(provider=provider, model=model, patches=[str(patch)])
+            if effort is not None:
+                options["effort"] = effort
+            self.configure(**options)
+            self.assert_ok(self.send(target="dsh", extra=extra))
+            call = self.calls()[-1]
+            configured, temporary = call["patches"]
+            path = Path(temporary["path"])
+            self.assertEqual(configured, {"path": str(patch), "text": "[]"})
+            self.assertEqual(path.parent, self.state / "topic")
+            self.assertEqual(call["argv"][:7], [
+                "--profile", "headless", "--patch", str(patch), "--patch", str(path), "--json",
+            ])
+            expected = {"provider": provider, "model": expected_model}
+            if expected_effort is not None:
+                expected["reasoningEffort"] = expected_effort
+            self.assertEqual(json.loads(temporary["text"]), [{"id": "agent-default-model", "config": expected}])
+            self.assertFalse(path.exists())
+            self.assert_no_temporary_files()
+        self.assertEqual(patch.read_text(encoding="utf-8"), "[]")
+
+    def test_provider_and_model_are_both_required_for_model_patch(self):
+        provider, model = uuid.uuid4().hex, uuid.uuid4().hex
+        for options, extra in (
+            ({"model": model}, ()), ({"provider": provider}, ()), ({"effort": "high"}, ()),
+            ({"model": model, "effort": "high"}, ()), ({"provider": provider, "effort": "high"}, ()),
+            ({}, ("--model", model)), ({}, ("--effort", "low")),
+        ):
+            with self.subTest(options=options, extra=extra):
+                self.configure(**options)
+                self.assert_failed(self.send(target="dsh", extra=extra), "dsh model needs a provider and a model")
+                self.assertEqual(self.calls(), [])
+                self.assert_clean_failure()
+        self.configure(provider=provider, effort="high")
+        self.assert_ok(self.send(target="dsh", extra=("--model", model)))
+
+    def test_missing_patch_file_error_names_expanded_path(self):
+        self.configure(patches=["~/dsh/missing.patch.yml"])
+        self.assert_failed(self.send(target="dsh"), "dsh patch file not found: " + str(self.home / "dsh/missing.patch.yml"))
+        self.assertEqual(self.calls(), [])
+        self.assert_clean_failure()
+
+    def test_command_string_and_list_profile_and_extra_args(self):
+        directory = self.root / "launcher with spaces"
+        directory.mkdir()
+        launcher = directory / "dsh"
+        for name in ("dsh", "fake_agent.py"):
+            shutil.copy2(FAKES / name, directory / name)
+        for command in (str(launcher), [sys.executable, "-u", str(launcher)]):
+            with self.subTest(command=command):
+                self.configure(command=command, profile="review", extra_args=["--verbose"])
+                self.assert_ok(self.send(target="dsh"))
+                call = self.calls()[-1]
+                self.assertEqual(call["executable"], str(launcher))
+                app = ["--session-id", self.session] if len(self.calls()) > 1 else []
+                self.assertEqual(call["argv"], ["--profile", "review", "--json"] + app + ["--verbose", "-"])
+
+    def test_invalid_seat_option_types_are_rejected_without_echoing_values(self):
+        value = "FAKE-" + uuid.uuid4().hex
+        cases = [(key, bad) for key in ("profile", "provider") for bad in (None, "", [], 1, "bad\x00value")]
+        cases += [("command", bad) for bad in (None, "", [], [""], [value, 1], "bad\x00value")]
+        cases += [("patches", bad) for bad in (None, "a.patch", [""], [value, 1], ["bad\x00value"])]
+        for key, bad in cases:
+            with self.subTest(key=key, bad=bad):
+                self.configure(**{key: bad})
+                result = self.cli("seats")
+                self.assert_failed(result, "Seat 'dsh'")
+                self.assertNotIn(value, result.stdout + result.stderr)
+        self.assertFalse(self.state.exists())
+
+    def test_reply_is_last_final_text_without_thinking_tools_or_streamed_text(self):
+        reply = "First line.\n\nFinal answer: 日本語.\n"
+        result = self.send(target="dsh", env={"BATON_FAKE_REPLY": reply, "BATON_FAKE_EARLIER_FINAL": "Discarded."})
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, "== #topic reply from dsh [2] (session {}) ==\n".format(self.session) + reply)
+        self.assertEqual(self.entries()[1].read_text(encoding="utf-8"), reply)
+
+    def test_error_event_fails_with_zero_or_nonzero_exit_and_shows_stderr_tail(self):
+        self.configure(provider=uuid.uuid4().hex, model=uuid.uuid4().hex)
+        message = "Driver failed: " + uuid.uuid4().hex
+        errors = "".join("diagnostic-{:02d}\n".format(number) for number in range(30))
+        for status in (0, 1):
+            with self.subTest(status=status):
+                result = self.send(target="dsh", env={
+                    "BATON_FAKE_ERROR": message, "BATON_FAKE_EXIT": str(status), "BATON_FAKE_STDERR": errors,
+                })
+                self.assert_failed(result, message)
+                if status:
+                    self.assertIn("exited with status 1", result.stderr)
+                self.assertIn("".join(errors.splitlines(True)[-20:]), result.stderr)
+                self.assertNotIn("diagnostic-09", result.stderr)
+                self.assertEqual((self.state / "topic/.stderr.dsh.log").read_text(encoding="utf-8"), errors)
+                self.assertEqual(result.stdout, "")
+                self.assert_clean_failure()
+
+    def test_nonzero_exit_after_final_is_a_failure(self):
+        self.configure(provider=uuid.uuid4().hex, model=uuid.uuid4().hex)
+        result = self.send(target="dsh", env={"BATON_FAKE_EXIT": "7"})
+        self.assert_failed(result, "exited with status 7")
+        self.assertEqual(result.stdout, "")
+        self.assert_clean_failure()
+
+    def test_missing_or_empty_final_does_not_fall_back_to_other_text(self):
+        self.configure(provider=uuid.uuid4().hex, model=uuid.uuid4().hex)
+        for env in ({"BATON_FAKE_NO_OUTPUT": "1"}, {"BATON_FAKE_REPLY": ""}, {"BATON_FAKE_REPLY": " \n\t"}):
+            with self.subTest(env=env):
+                if "BATON_FAKE_REPLY" in env:
+                    env = dict(env, BATON_FAKE_EARLIER_FINAL="Discarded answer.")
+                self.assert_failed(self.send(target="dsh", env=env), "empty reply")
+                self.assert_clean_failure()
+
+    def test_missing_or_invalid_session_is_a_failure(self):
+        cases = [{"BATON_FAKE_NO_SESSION": "1"}] + [
+            {"BATON_FAKE_SESSION": value} for value in ("", " ", "first\nsecond", "first\rsecond")
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                self.assert_failed(self.send(target="dsh", env=env), "missing or invalid session id")
+                self.assert_clean_failure()
+
+    def test_model_patch_is_removed_after_launch_failure_and_timeout(self):
+        options = dict(provider=uuid.uuid4().hex, model=uuid.uuid4().hex)
+        self.configure(**dict(options, command=str(self.root / "missing-executable")))
+        self.assert_failed(self.send(target="dsh"), "could not run")
+        self.assert_clean_failure()
+        self.configure(timeout=0.3, **options)
+        result = self.send(target="dsh", env={"BATON_FAKE_DELAY": "60", "BATON_FAKE_STDERR": "Waiting.\n"})
+        self.assert_failed(result, "timed out after 0.3 seconds")
+        self.assertIn("Waiting.", result.stderr)
+        self.assert_clean_failure()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self.calls()[-1]["pid"], 0)
+
+    def test_failed_continuation_preserves_session_and_can_retry(self):
+        self.assert_ok(self.send(target="dsh"))
+        self.assert_failed(self.send(target=None, env={"BATON_FAKE_ERROR": "Driver failed."}), "Driver failed.")
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.value("sessions/dsh"), self.session)
+        self.assertEqual(self.value("seen/dsh"), "1")
+        self.assert_ok(self.send(target=None))
+        self.assertEqual(self.calls()[-1]["argv"], ["--profile", "headless", "--json", "--session-id", self.session, "-"])
+        self.assertEqual([path.name[:4] for path in self.entries()], ["0001", "0002", "0003", "0004"])
+
+    def test_fan_out_with_dsh_target(self):
+        result = self.send(target="codex,dsh")
+        self.assert_ok(result)
+        self.assertEqual({call["agent"] for call in self.calls()}, {"codex", "dsh"})
+        self.assertEqual([path.name for path in self.entries()], [
+            "0001-claude-codex+dsh.md", "0002-codex-claude.md", "0003-dsh-claude.md",
+        ])
+        self.assertEqual(self.value("sessions/dsh"), self.session)
+        self.assertEqual(self.value("seen/dsh"), "1")
+        self.assertIn("== #topic reply from codex [2]", result.stdout)
+        self.assertIn("== #topic reply from dsh [3]", result.stdout)
+        self.assert_no_temporary_files()
 
 
 class OpenAIAdapterTests(IsolatedTest):
@@ -1912,12 +2133,12 @@ class ConfigAndCommandTests(IsolatedTest):
 
     def test_future_adapters_can_be_configured_but_not_called(self):
         self.write_config({"seats": {
-            "dsh": {"adapter": "dsh"},
+            "future": {"adapter": "future"},
         }})
         self.assert_ok(self.cli("seats"))
-        self.assert_failed(self.send(target="dsh"), "is not implemented yet")
+        self.assert_failed(self.send(target="future"), "is not implemented yet")
         self.assertFalse(self.state.exists())
-        self.assert_ok(self.send(sender="dsh", target="codex"))
+        self.assert_ok(self.send(sender="future", target="codex"))
 
     def test_openai_options_are_validated_when_loading_config(self):
         seat = {"adapter": "openai", "base_url": "https://example.invalid/v1", "model": uuid.uuid4().hex}
