@@ -380,6 +380,94 @@ its absolute path. `--open` then opens it with `open` (macOS) or `xdg-open`
   horizontal page scroll (long lines wrap; code blocks scroll inside).
 - `baton view` takes no lock and changes no cursors.
 
+## Desktop transport
+
+Seat option `"transport": "desktop"`, allowed for the `claude` adapter and the
+`codex` adapter, macOS only (elsewhere: error `desktop transport needs macOS`).
+Claude's default stays the CLI, codex's stays `app-server`. The send then lands in
+the real app conversation, visibly, the way a person would type it.
+
+New conversation: with no stored session, the seat's headless path runs unchanged,
+so the conversation exists and has an id. Every later send uses this section. A
+`Request.session_id` always comes from baton; the transport never searches for "the
+current conversation".
+
+Input, under the exclusive lock `HOME/desktop.lock` held only for steps 1-5, so
+fan-out and parallel tags cannot interleave on the one keyboard focus:
+
+1. Note the transcript's end offset (below). No transcript: error.
+2. Open the conversation: codex `open codex://threads/SID`; claude the same code as
+   `baton open` (share it). The app name for activation is seat option `app`
+   (string), default `Codex` for codex and `Claude` for claude; `process` is the
+   System Events process name, default equal to `app`.
+3. Save the clipboard's plain text with `pbpaste`, put the prompt there with
+   `pbcopy`. Rich clipboard content is not preserved; this is documented.
+4. Wait `desktop_settle_sec` (number, default 2) so the app can switch conversation.
+   One `osascript` run, script on stdin, process and app names passed as argv, never
+   spliced into source. It activates the app, polls up to `desktop_focus_sec`
+   (number, default 15) until the process exists, is frontmost, and the focused
+   element's role is `AXTextArea` or `AXTextField`, and prints the focused element's
+   value and its placeholder as JSON-safe lines. Inside the poll only "not ready yet"
+   is tolerated; Accessibility errors propagate. Python decides: a value that cannot
+   be read fails with `SEAT: could not reach the message box`; a non-empty value after
+   stripping whitespace that differs from the placeholder fails with `SEAT: the app
+   has an unsent draft`, leaving the draft alone. The script never pastes.
+5. A second `osascript` run checks frontmost and role, sends Cmd+V, waits 0.3 seconds,
+   checks frontmost and role again, and presses Return only if both hold. Keystrokes go
+   out only after those checks. Step 3's saved text is restored in a `finally`,
+   whatever happened, through a plain bounded `subprocess.run`, not `req.children`, so
+   an interrupt cannot skip it; pbcopy and pbpaste run with `LC_ALL=en_US.UTF-8`. The
+   lock is released. A restore failure after Return is a stderr warning, never a failed
+   send, because the prompt was delivered and a retry would send it twice.
+
+After taking the lock and before opening, an interrupted worker stops without touching
+the app. `open` is bounded by 30 seconds. Lock waits honour the interrupt and
+`req.timeout`.
+
+Wrong-conversation limit: the apps offer no reliable way to read which conversation is
+showing, so step 4 cannot prove it. Delivery is therefore confirmed afterwards: if the
+user line has not appeared in SID's transcript within `desktop_delivery_sec` (number,
+default 20) after Return, the send fails with `SEAT: the message did not reach this
+conversation; check the app, it may have gone to another one`. This is detection, not
+prevention, and the README says so.
+
+osascript error -1719 or -25211, or a message containing `assistive access` or
+`補助アクセス`, becomes `baton needs Accessibility permission: System Settings >
+Privacy & Security > Accessibility, for the app that runs baton`. Nothing is pasted
+without steps 1-4 passing, and any failure before Return leaves the conversation
+unchanged. There is no fallback to the headless path: a failed desktop send is a
+failed send, so a reply is never silently taken from a different conversation.
+
+Output comes from the agent's own transcript file, polled every 0.25 seconds from the
+noted offset, whole lines only, until `req.timeout`:
+
+- codex: the file is the single `rollout-*-SID.jsonl` under `$CODEX_HOME/sessions`
+  (`~/.codex` by default), searched recursively. First find an `event_msg` whose
+  payload `type` is `user_message` and whose `message` matches the prompt (below). After it, the reply is `last_agent_message` of the next `event_msg`
+  with payload `type` `task_complete`. Payload type `turn_aborted` is a failure.
+- claude: the file is `$CLAUDE_CONFIG_DIR/projects/*/SID.jsonl` (`~/.claude` by
+  default). First find a `type: user` line whose text content matches the prompt. After it, group `type: assistant` lines by `message.id`. The turn has ended
+  when the newest group has `stop_reason` `end_turn`, has a text block, and the file
+  has not grown for 2 seconds. The reply is that group's text blocks joined by newlines.
+- Match: the prompt's last 200 characters are found in the message, with all runs of
+  whitespace collapsed to one space on both sides. The end of a prompt holds the new
+  request and `Reply to the last entry [N].`, which the fixed header does not.
+- Unparsable lines and unknown types are skipped. The match keeps a user's own
+  message in the same conversation from being taken for baton's. Timeout: failure
+  `timed out after N seconds`.
+
+Reply session id is the same SID. The lock is not held while waiting, so a slow
+reply never blocks another conversation.
+
+Permission boundary: the app's own permission mode applies, not baton's. `--write`
+and read-only cannot be enforced, so each desktop send prints `baton: SEAT: the app's
+own permission mode applies` to stderr, and `--model`, `--effort` and seat `model`,
+`effort`, `extra_args` are ignored for desktop sends with the same kind of notice when
+set. `baton seats` shows `transport`. It takes the screen: the app comes to the front,
+and the Mac must be unlocked and logged in. `baton serve` needs no change, since it runs
+`baton send`; its process (Terminal) needs the Accessibility grant, and a phone can
+therefore drive the desktop apps through it.
+
 ## Web screen
 
 `baton serve [--port N] [--allow-host HOST]...` runs a local web screen

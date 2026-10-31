@@ -552,7 +552,8 @@ class CodexAppServerTests(IsolatedTest):
         for transport in ("invalid", "", None, [], 1):
             with self.subTest(transport=transport):
                 self.write_config({"seats": {"codex": {"transport": transport}}})
-                self.assert_failed(self.send(), "codex transport must be 'app-server' or 'exec'")
+                self.assert_failed(
+                    self.send(), "codex transport must be 'app-server', 'exec' or 'desktop'")
                 self.assertFalse(self.state.exists())
                 self.assertEqual(self.calls(), [])
 
@@ -2605,6 +2606,661 @@ class ConfigAndCommandTests(IsolatedTest):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("Traceback", result.stderr)
         self.assert_ok(self.cli("--help"))
+
+
+class DesktopTransportTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.tools = self.root / "desktop-tools.jsonl"
+        self.clipboard = self.root / "clipboard.txt"
+        self.claude_root = self.root / "claude-config"
+        self.codex_root = self.root / "codex-home"
+        (self.claude_root / "projects" / "project").mkdir(parents=True)
+        (self.codex_root / "sessions" / "2026" / "10" / "31").mkdir(parents=True)
+        self.env.update({
+            "BATON_FAKE_TOOL_RECORD": str(self.tools),
+            "BATON_FAKE_CLIPBOARD": str(self.clipboard),
+            "BATON_FAKE_OSASCRIPT_MODES": "ok,ok",
+            "BATON_FAKE_OSASCRIPT_DELAY": "0",
+            "BATON_FAKE_PBCOPY_EXITS": "0",
+            "BATON_FAKE_PBPASTE_EXIT": "0",
+            "CLAUDE_CONFIG_DIR": str(self.claude_root),
+            "CODEX_HOME": str(self.codex_root),
+            "BATON_TEST_DESKTOP_POLL_SEC": "0.01",
+            "BATON_TEST_DESKTOP_QUIET_SEC": "0.05",
+        })
+        self.clipboard.write_text("clipboard before", encoding="utf-8")
+
+    def configure(self, kind="claude", seat=None, timeout=1800, **options):
+        name = seat or kind
+        data = {"adapter": kind, "transport": "desktop", "desktop_settle_sec": 0.01}
+        data.update(options)
+        self.write_config({"timeout_sec": timeout, "seats": {name: data}})
+
+    def first(self, kind="claude", seat=None, tag="topic"):
+        name = seat or kind
+        sender = "codex" if kind == "claude" else "claude"
+        self.assert_ok(self.send(sender=sender, target=name, tag=tag))
+        return self.value("sessions/" + name, tag)
+
+    def transcript_path(self, kind, session, root=None):
+        if kind == "claude":
+            return (root or self.claude_root) / "projects" / "project" / (session + ".jsonl")
+        return (root or self.codex_root) / "sessions" / "2026" / "10" / "31" / (
+            "rollout-2026-10-31T00-00-00-" + session + ".jsonl")
+
+    def transcript(self, kind, session, root=None):
+        path = self.transcript_path(kind, session, root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def tool_calls(self, name=None):
+        if not self.tools.is_file():
+            return []
+        calls = [json.loads(line) for line in self.tools.read_text(encoding="utf-8").splitlines() if line]
+        return [call for call in calls if name is None or call["tool"] == name]
+
+    def wait_for_copy(self, marker, deadline=5):
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            for call in self.tool_calls("pbcopy"):
+                if marker in call["stdin"]:
+                    return call["stdin"]
+            time.sleep(0.01)
+        return None
+
+    def reply_when_copied(self, path, marker, build):
+        prompt = self.wait_for_copy(marker)
+        if prompt is None:
+            return
+        try:
+            with path.open("a", encoding="utf-8") as stream:
+                for line in build(prompt):
+                    if isinstance(line, dict) and "sleep" in line:
+                        time.sleep(line["sleep"])
+                        continue
+                    if isinstance(line, dict) and "raw" in line:
+                        stream.write(line["raw"])
+                        stream.flush()
+                        time.sleep(0.05)
+                        continue
+                    text = line if isinstance(line, str) else json.dumps(line)
+                    stream.write(text + "\n")
+                    stream.flush()
+                    time.sleep(0.02)
+        except OSError:
+            pass
+
+    def start_desktop(self, kind="claude", seat=None, build=None, modes="ok,ok", tag="topic",
+                      body="A follow-up.\n", extra=(), create=True, env=None, root=None):
+        name = seat or kind
+        session = self.value("sessions/" + name, tag)
+        path = self.transcript(kind, session, root) if create \
+            else self.transcript_path(kind, session, root)
+        self.env["BATON_FAKE_OSASCRIPT_MODES"] = modes
+        sender = "codex" if kind == "claude" else "claude"
+        argv = [sys.executable, str(BATON), "send", "--from", sender, "--tag", tag,
+                "--to", name, "--body", "-"] + list(extra)
+        process = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(self.work), env=self.environment(env),
+        )
+        process.stdin.write(body.encode("utf-8"))
+        process.stdin.close()
+        process.stdin = None
+        writer = None
+        if build is not None:
+            writer = threading.Thread(
+                target=self.reply_when_copied, args=(path, body.strip(), build))
+            writer.start()
+        return process, writer, argv
+
+    def finish_desktop(self, process, writer, argv):
+        stdout, stderr = process.communicate(timeout=15)
+        if writer is not None:
+            writer.join(timeout=5)
+        result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+        result.stdout = stdout.decode("utf-8")
+        result.stderr = stderr.decode("utf-8")
+        return result
+
+    def send_desktop(self, kind="claude", build=None, seat=None, modes="ok,ok", tag="topic",
+                     body="A follow-up.\n", extra=(), create=True, env=None, root=None):
+        return self.finish_desktop(*self.start_desktop(
+            kind=kind, seat=seat, build=build, modes=modes, tag=tag, body=body,
+            extra=extra, create=create, env=env, root=root))
+
+    def app_round(self, kind="claude", reply="The app's reply.\n", user_text=None, after=()):
+        def build(prompt):
+            text = user_text(prompt) if callable(user_text) else (user_text or prompt)
+            if kind == "claude":
+                yield {"type": "user", "message": {"role": "user", "content": [
+                    {"type": "text", "text": text}]}}
+                for line in after:
+                    yield line
+                yield {"type": "assistant", "message": {
+                    "id": "msg_reply", "content": [{"type": "text", "text": reply}],
+                    "stop_reason": "end_turn"}}
+            else:
+                yield {"type": "event_msg", "payload": {"type": "user_message", "message": text}}
+                for line in after:
+                    yield line
+                yield {"type": "event_msg", "payload": {
+                    "type": "task_complete", "last_agent_message": reply}}
+        return build
+
+    def test_claude_first_send_is_headless_then_later_sends_use_the_app(self):
+        self.configure("claude")
+        session = self.first("claude")
+        headless = [call for call in self.calls() if call["argv"][:1] != ["--desktop"]]
+        self.assertEqual(len(headless), 1)
+        self.assertEqual(headless[0]["argv"][:2], ["-p", "--output-format"])
+        self.assertEqual(self.tool_calls(), [])
+        result = self.send_desktop("claude", self.app_round("claude", "App answer.\n"))
+        self.assert_ok(result)
+        self.assertIn("App answer.", result.stdout)
+        self.assertEqual(result.stderr, "baton: claude: the app's own permission mode applies\n")
+        headless = [call for call in self.calls() if call["argv"][:1] != ["--desktop"]]
+        self.assertEqual(len(headless), 1)
+        self.assertEqual([call["tool"] for call in self.tool_calls()],
+                         ["pbpaste", "pbcopy", "osascript", "osascript", "pbcopy"])
+        self.assertIn("baton, continued (#topic)", self.tool_calls("pbcopy")[0]["stdin"])
+        focus, paste = self.tool_calls("osascript")
+        self.assertEqual(focus["argv"], ["-", "Claude", "Claude", "15"])
+        self.assertEqual(paste["argv"], ["-", "Claude"])
+        self.assertIn("AXFocusedUIElement", focus["stdin"])
+        self.assertIn("keystroke", paste["stdin"])
+        reply = self.state / "topic" / "msgs" / "0004-claude-codex.md"
+        self.assertEqual(reply.read_text(encoding="utf-8"), "App answer.\n")
+        self.assertEqual(self.value("sessions/claude"), session)
+        self.assertEqual(self.value("seen/claude"), "3")
+        self.assertEqual(self.clipboard.read_text(encoding="utf-8"), "clipboard before")
+        self.assertEqual(len(self.entries()), 4)
+
+    def test_codex_first_send_is_headless_then_later_sends_use_the_app(self):
+        self.configure("codex")
+        session = self.first("codex")
+        rpc_before = self.rpc_record.read_text(encoding="utf-8")
+        self.assertIn("thread/start", rpc_before)
+        self.assertEqual(self.tool_calls(), [])
+        result = self.send_desktop("codex", self.app_round("codex", "Codex app answer.\n"))
+        self.assert_ok(result)
+        self.assertIn("Codex app answer.", result.stdout)
+        self.assertEqual([call["tool"] for call in self.tool_calls()],
+                         ["open", "pbpaste", "pbcopy", "osascript", "osascript", "pbcopy"])
+        self.assertEqual(self.tool_calls("open")[0]["argv"], ["codex://threads/" + session])
+        self.assertEqual(self.rpc_record.read_text(encoding="utf-8"), rpc_before)
+        reply = self.state / "topic" / "msgs" / "0004-codex-claude.md"
+        self.assertEqual(reply.read_text(encoding="utf-8"), "Codex app answer.\n")
+        self.assertEqual(self.value("sessions/codex"), session)
+
+    def test_draft_present_is_left_alone_and_nothing_is_pasted(self):
+        self.configure("claude")
+        session = self.first("claude")
+        transcript = self.transcript("claude", session)
+        before = transcript.read_bytes()
+        result = self.send_desktop("claude", modes="draft")
+        self.assert_failed(result, "claude: the app has an unsent draft")
+        self.assertEqual(transcript.read_bytes(), before)
+        self.assertEqual(len(self.tool_calls("osascript")), 1)
+        self.assertNotIn("keystroke", self.tool_calls("osascript")[0]["stdin"])
+        self.assertEqual(self.clipboard.read_text(encoding="utf-8"), "clipboard before")
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.value("sessions/claude"), session)
+        self.assertEqual(self.value("seen/claude"), "1")
+
+    def test_whitespace_only_value_counts_as_empty(self):
+        self.configure("claude")
+        self.first("claude")
+        result = self.send_desktop("claude", self.app_round("claude"), modes="blank")
+        self.assert_ok(result)
+        self.assertIn("The app's reply.", result.stdout)
+
+    def test_unreadable_value_fails_as_an_unreachable_message_box(self):
+        self.configure("claude")
+        self.first("claude")
+        result = self.send_desktop("claude", modes="unreadable")
+        self.assert_failed(result, "claude: could not reach the message box")
+        self.assertEqual(len(self.tool_calls("osascript")), 1)
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_unreachable_message_box_is_a_failure(self):
+        self.configure("claude")
+        self.first("claude")
+        for mode in ("not_frontmost", "no_field", "not_ready"):
+            with self.subTest(mode=mode):
+                result = self.send_desktop("claude", modes=mode)
+                self.assert_failed(result, "claude: could not reach the message box")
+                self.assertEqual(len(self.entries()), 2)
+
+    def test_paste_stage_not_frontmost_fails_before_return(self):
+        self.configure("claude")
+        self.first("claude")
+        result = self.send_desktop("claude", self.app_round("claude"), modes="ok,not_frontmost")
+        self.assert_failed(result, "claude: could not reach the message box")
+        self.assertEqual(len(self.tool_calls("osascript")), 2)
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_accessibility_errors_name_the_permission_to_grant(self):
+        self.configure("claude")
+        self.first("claude")
+        for mode in ("permission_1719", "permission_25211", "permission_1743",
+                     "permission_message", "permission_japanese"):
+            with self.subTest(mode=mode):
+                result = self.send_desktop("claude", modes=mode)
+                self.assert_failed(
+                    result,
+                    "baton needs Accessibility permission: System Settings > "
+                    "Privacy & Security > Accessibility and Automation, "
+                    "for the app that runs baton",
+                )
+                self.assertEqual(len(self.entries()), 2)
+
+    def test_clipboard_is_restored_after_success_and_failure(self):
+        self.configure("claude")
+        self.first("claude")
+        self.assert_ok(self.send_desktop("claude", self.app_round("claude")))
+        self.assertEqual(self.clipboard.read_text(encoding="utf-8"), "clipboard before")
+        copies = self.tool_calls("pbcopy")
+        self.assertIn("baton, continued (#topic)", copies[0]["stdin"])
+        self.assertEqual(copies[1]["stdin"], "clipboard before")
+        self.assert_failed(self.send_desktop("claude", modes="draft"),
+                           "the app has an unsent draft")
+        self.assertEqual(self.clipboard.read_text(encoding="utf-8"), "clipboard before")
+        self.assertEqual(self.tool_calls("pbcopy")[-1]["stdin"], "clipboard before")
+
+    def test_reply_timeout_is_a_failure_and_releases_the_lock(self):
+        self.configure("claude", timeout=0.6, desktop_delivery_sec=10)
+        self.first("claude")
+        result = self.send_desktop("claude")
+        self.assert_failed(result, "claude: timed out after 0.6 seconds")
+        self.assertEqual(len(self.entries()), 2)
+        with (self.state / "desktop.lock").open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_delivery_not_confirmed_fails_with_the_new_message(self):
+        self.configure("claude", timeout=5, desktop_delivery_sec=0.3)
+        self.first("claude")
+        started = time.monotonic()
+        result = self.send_desktop("claude")
+        self.assert_failed(
+            result, "claude: the message did not reach this conversation; "
+                    "check the app, it may have gone to another one")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_another_users_message_is_not_taken_as_the_reply(self):
+        self.configure("claude", timeout=5, desktop_delivery_sec=0.3)
+        self.first("claude")
+
+        def build(prompt):
+            yield {"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "A person's own question."}]}}
+            yield {"type": "assistant", "message": {
+                "id": "msg_person", "content": [{"type": "text", "text": "Not baton's answer."}],
+                "stop_reason": "end_turn"}}
+
+        result = self.send_desktop("claude", build)
+        self.assert_failed(result, "the message did not reach this conversation")
+        self.assertNotIn("Not baton's answer.", result.stdout)
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_stale_content_before_the_offset_is_not_taken(self):
+        self.configure("claude")
+        session = self.first("claude")
+        body = "A" * 300 + "\n"
+        path = self.transcript("claude", session)
+        path.write_text(json.dumps({"type": "user", "message": {
+            "role": "user", "content": [{"type": "text", "text": body}]}}) + "\n" +
+            json.dumps({"type": "assistant", "message": {
+                "id": "msg_stale", "content": [{"type": "text", "text": "Stale answer."}],
+                "stop_reason": "end_turn"}}) + "\n", encoding="utf-8")
+        def build(prompt):
+            yield {"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": prompt}]}}
+            yield {"sleep": 0.2}
+            yield {"type": "assistant", "message": {
+                "id": "msg_fresh", "content": [{"type": "text", "text": "Fresh answer.\n"}],
+                "stop_reason": "end_turn"}}
+
+        result = self.send_desktop("claude", build, body=body)
+        self.assert_ok(result)
+        self.assertIn("Fresh answer.", result.stdout)
+        self.assertNotIn("Stale answer.", result.stdout)
+
+    def test_partial_last_line_is_not_acted_on(self):
+        self.configure("claude")
+        self.first("claude")
+
+        def build(prompt):
+            yield {"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": prompt}]}}
+            yield {"raw": '{"type": "assistant", "message": {"id": "msg_part", '}
+            yield {"raw": '"content": [{"type": "text", "text": "Partial answer."}], '
+                          '"stop_reason": "end_turn"}}\n'}
+            yield {"type": "assistant", "message": {
+                "id": "msg_final", "content": [{"type": "text", "text": "Final answer."}],
+                "stop_reason": "end_turn"}}
+
+        result = self.send_desktop("claude", build)
+        self.assert_ok(result)
+        self.assertIn("Final answer.", result.stdout)
+        self.assertNotIn("Partial answer.", result.stdout)
+
+    def test_altered_whitespace_still_matches_the_prompt(self):
+        self.configure("claude")
+        self.first("claude")
+        result = self.send_desktop(
+            "claude", self.app_round(
+                "claude", "Whitespace answer.\n",
+                user_text=lambda prompt: prompt.replace("\n", "\r\n").replace(" ", "   ")))
+        self.assert_ok(result)
+        self.assertIn("Whitespace answer.", result.stdout)
+
+    def test_unparsable_transcript_lines_are_skipped(self):
+        self.configure("claude")
+        self.first("claude")
+        reply = self.app_round("claude", "Answer after noise.\n")
+
+        def build(prompt):
+            yield "not json at all"
+            yield "[]"
+            yield "{\"type\": "
+            for line in reply(prompt):
+                yield line
+
+        result = self.send_desktop("claude", build)
+        self.assert_ok(result)
+        self.assertIn("Answer after noise.", result.stdout)
+
+    def test_claude_groups_text_by_message_id_and_drops_older_groups(self):
+        self.configure("claude")
+        self.first("claude")
+
+        def build(prompt):
+            yield {"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": prompt}]}}
+            yield {"type": "assistant", "message": {
+                "id": "msg_old", "content": [{"type": "text", "text": "Earlier narration."}],
+                "stop_reason": None}}
+            yield {"type": "assistant", "message": {
+                "id": "msg_new", "content": [{"type": "text", "text": "First part."}],
+                "stop_reason": None}}
+            yield {"type": "assistant", "message": {
+                "id": "msg_new", "content": [{"type": "text", "text": "Second part."}],
+                "stop_reason": "end_turn"}}
+
+        result = self.send_desktop("claude", build)
+        self.assert_ok(result)
+        self.assertEqual(self.value("msgs/0004-claude-codex.md"), "First part.\nSecond part.")
+        self.assertNotIn("Earlier narration.", result.stdout)
+
+    def test_codex_turn_aborted_is_a_failure(self):
+        self.configure("codex")
+        self.first("codex")
+        build = self.app_round("codex", after=[{
+            "type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}}])
+        result = self.send_desktop("codex", build)
+        self.assert_failed(result, "codex: the app aborted the turn")
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_no_transcript_is_an_error_before_any_tool_runs(self):
+        self.configure("claude")
+        self.first("claude")
+        result = self.send_desktop("claude", create=False)
+        self.assert_failed(result, "claude: no transcript for session")
+        self.assertEqual(self.tool_calls(), [])
+
+    def test_seat_env_selects_the_transcript_root(self):
+        elsewhere = self.root / "elsewhere"
+        self.configure("claude", env={"CLAUDE_CONFIG_DIR": str(elsewhere)})
+        session = self.first("claude")
+        result = self.send_desktop("claude", self.app_round("claude", "Found answer.\n"),
+                                   root=elsewhere)
+        self.assert_ok(result)
+        self.assertIn("Found answer.", result.stdout)
+
+    def test_app_and_process_names_are_arguments_never_script_source(self):
+        self.configure("claude", app="ClaudeTestApp", process="ClaudeTestProcess",
+                       desktop_focus_sec=0.5)
+        self.first("claude")
+        self.assert_ok(self.send_desktop("claude", self.app_round("claude")))
+        focus, paste = self.tool_calls("osascript")
+        self.assertEqual(focus["argv"], ["-", "ClaudeTestProcess", "ClaudeTestApp", "0.5"])
+        self.assertEqual(paste["argv"], ["-", "ClaudeTestProcess"])
+        for call in (focus, paste):
+            self.assertNotIn("ClaudeTestApp", call["stdin"])
+            self.assertNotIn("ClaudeTestProcess", call["stdin"])
+        self.assertIn("AXFocusedUIElement", focus["stdin"])
+        self.assertIn("keystroke", paste["stdin"])
+
+    def test_model_and_effort_notices_for_desktop_sends(self):
+        self.configure("claude", model="some-model", extra_args=["--verbose"])
+        self.first("claude")
+        result = self.send_desktop("claude", self.app_round("claude"))
+        self.assert_ok(result)
+        self.assertIn("baton: claude: the app's own permission mode applies", result.stderr)
+        self.assertIn("baton: claude: model, effort and extra_args are ignored for the "
+                      "desktop transport", result.stderr)
+        seats = self.cli("seats")
+        self.assert_ok(seats)
+        self.assertIn('"transport": "desktop"', seats.stdout)
+
+    def test_desktop_transport_needs_macos(self):
+        self.configure("claude")
+        self.first("claude")
+        script = runpy.run_path(str(BATON))
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+                mock.patch.object(script["sys"], "platform", "linux"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            status = script["main"]([
+                "send", "--from", "codex", "--tag", "topic", "--to", "claude",
+                "--note", "A follow-up.",
+            ])
+        self.assertEqual(status, 1)
+        self.assertIn("desktop transport needs macOS", stderr.getvalue())
+        self.assertEqual(len(self.entries()), 2)
+
+    def test_open_failures_stop_before_the_clipboard(self):
+        self.configure("codex")
+        self.first("codex")
+        self.env["BATON_FAKE_OPEN_EXIT"] = "1"
+        try:
+            result = self.send_desktop("codex")
+        finally:
+            self.env.pop("BATON_FAKE_OPEN_EXIT")
+        self.assert_failed(result, "Could not open codex thread")
+        self.assertEqual(self.tool_calls("pbpaste"), [])
+        self.configure("claude")
+        session = self.first("claude")
+        self.transcript("claude", session)
+        self.env["BATON_FAKE_EXIT"] = "1"
+        try:
+            result = self.send_desktop("claude")
+        finally:
+            self.env.pop("BATON_FAKE_EXIT")
+        self.assert_failed(result, "Could not open claude session")
+        self.assertEqual(len(self.tool_calls("pbpaste")), 0)
+
+    def test_pbpaste_and_pbcopy_failures_use_the_clipboard_message(self):
+        self.configure("claude")
+        self.first("claude")
+        self.env["BATON_FAKE_PBPASTE_EXIT"] = "1"
+        try:
+            result = self.send_desktop("claude")
+        finally:
+            self.env["BATON_FAKE_PBPASTE_EXIT"] = "0"
+        self.assert_failed(result, "claude: could not read the clipboard")
+        self.assertEqual(self.tool_calls("pbcopy"), [])
+        self.env["BATON_FAKE_PBCOPY_EXITS"] = "1,0"
+        try:
+            result = self.send_desktop("claude")
+        finally:
+            self.env["BATON_FAKE_PBCOPY_EXITS"] = "0"
+        self.assert_failed(result, "claude: could not write the clipboard")
+        self.assertEqual(self.clipboard.read_text(encoding="utf-8"), "clipboard before")
+
+    def test_clipboard_is_restored_when_the_send_is_interrupted(self):
+        self.configure("claude", desktop_settle_sec=0.5)
+        self.first("claude")
+        process, writer, argv = self.start_desktop("claude", body="An interrupted question.\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any("An interrupted question." in call["stdin"]
+                   for call in self.tool_calls("pbcopy")):
+                break
+            time.sleep(0.01)
+        os.kill(process.pid, signal.SIGINT)
+        result = self.finish_desktop(process, writer, argv)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("interrupted", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.clipboard.read_text(encoding="utf-8"), "clipboard before")
+
+    def test_restore_failure_after_return_is_only_a_warning(self):
+        self.configure("claude")
+        self.first("claude")
+        self.env["BATON_FAKE_PBCOPY_EXITS"] = "0,1"
+        try:
+            result = self.send_desktop("claude", self.app_round("claude", "Delivered.\n"))
+        finally:
+            self.env["BATON_FAKE_PBCOPY_EXITS"] = "0"
+        self.assert_ok(result)
+        self.assertIn("Delivered.", result.stdout)
+        self.assertIn("baton: claude: could not restore the clipboard", result.stderr)
+        self.assertEqual(len(self.entries()), 4)
+
+    def test_lock_is_free_during_the_reply_wait(self):
+        self.configure("claude", desktop_settle_sec=0.01)
+        self.first("claude")
+
+        def build(prompt):
+            yield {"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": prompt}]}}
+            yield {"sleep": 0.6}
+            yield {"type": "assistant", "message": {
+                "id": "msg_reply", "content": [{"type": "text", "text": "Locked answer."}],
+                "stop_reason": "end_turn"}}
+
+        process, writer, argv = self.start_desktop("claude", build=build)
+        self.assertIsNotNone(self.wait_for_copy("A follow-up."))
+        acquired = False
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                with (self.state / "desktop.lock").open() as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                time.sleep(0.01)
+        self.assertTrue(acquired, "desktop lock was still held during the reply wait")
+        self.assertIsNone(process.poll())
+        result = self.finish_desktop(process, writer, argv)
+        self.assert_ok(result)
+        self.assertIn("Locked answer.", result.stdout)
+
+    def test_two_desktop_sends_serialise_on_the_lock(self):
+        self.write_config({"timeout_sec": 10, "seats": {
+            "one": {"adapter": "claude", "transport": "desktop", "app": "AppOne",
+                    "process": "ProcOne", "desktop_settle_sec": 0.05},
+            "two": {"adapter": "claude", "transport": "desktop", "app": "AppTwo",
+                    "process": "ProcTwo", "desktop_settle_sec": 0.05},
+        }})
+        self.first("claude", seat="one")
+        self.first("claude", seat="two", tag="other")
+        self.env["BATON_FAKE_OSASCRIPT_DELAY"] = "0.05"
+        try:
+            one = self.start_desktop("claude", seat="one", build=self.app_round("claude", "One.\n"),
+                                     tag="topic", body="Question one.\n")
+            two = self.start_desktop("claude", seat="two", build=self.app_round("claude", "Two.\n"),
+                                     tag="other", body="Question two.\n")
+            first = self.finish_desktop(*one)
+            second = self.finish_desktop(*two)
+        finally:
+            self.env["BATON_FAKE_OSASCRIPT_DELAY"] = "0"
+        self.assert_ok(first)
+        self.assert_ok(second)
+
+        def window(process_name, marker):
+            times = [call["time"] for call in self.tool_calls("osascript")
+                     if call["argv"][1] == process_name]
+            times += [call["time"] for call in self.tool_calls("pbcopy")
+                      if marker in call["stdin"]]
+            return min(times), max(times)
+
+        one_window = window("ProcOne", "Question one.")
+        two_window = window("ProcTwo", "Question two.")
+        self.assertTrue(one_window[1] < two_window[0] or two_window[1] < one_window[0],
+                        (one_window, two_window))
+
+    def test_invalid_desktop_config_is_rejected(self):
+        cases = [
+            ({"seats": {"opencode": {"adapter": "opencode", "transport": "desktop"}}},
+             "only for the claude and codex adapters"),
+            ({"seats": {"codex": {"transport": "pigeon"}}}, "codex transport must be"),
+            ({"seats": {"claude": {"transport": "exec"}}}, "claude transport must be"),
+            ({"seats": {"claude": {"transport": "desktop", "desktop_focus_sec": 0}}},
+             "desktop_focus_sec must be a positive, finite number"),
+            ({"seats": {"claude": {"transport": "desktop", "desktop_settle_sec": -1}}},
+             "desktop_settle_sec must be a positive, finite number"),
+            ({"seats": {"claude": {"transport": "desktop", "desktop_delivery_sec": "20"}}},
+             "desktop_delivery_sec must be a positive, finite number"),
+            ({"seats": {"claude": {"transport": "desktop", "app": ""}}},
+             "option 'app' must be a nonempty string"),
+            ({"seats": {"claude": {"transport": "desktop", "process": ""}}},
+             "option 'process' must be a nonempty string"),
+            ({"seats": {"claude": {"transport": 3}}}, "claude transport must be"),
+            ({"seats": {"opencode": {"adapter": "opencode", "transport": 3}}},
+             "option 'transport' must be a nonempty string"),
+        ]
+        for data, message in cases:
+            with self.subTest(message=message):
+                self.write_config(data)
+                self.assert_failed(self.cli("seats"), message)
+        self.write_config({"seats": {"claude": {"transport": "cli"}}})
+        self.assert_ok(self.cli("seats"))
+        self.assertEqual(self.tool_calls(), [])
+        self.assertEqual(self.calls(), [])
+
+    def test_applescript_structure_keeps_checks_before_keystrokes(self):
+        script = runpy.run_path(str(BATON))
+        focus = script["DESKTOP_FOCUS_SCRIPT"]
+        paste = script["DESKTOP_PASTE_SCRIPT"]
+        for text in (focus, paste):
+            self.assertNotIn("draft", text.lower())
+            self.assertIn("on error", text)
+            self.assertIn("error errorMessage number errorNumber", text)
+        self.assertIn("AXPlaceholderValue", focus)
+        self.assertIn("jsonText", focus)
+        self.assertIn("exists process", focus)
+        self.assertNotIn("keystroke", focus)
+        self.assertNotIn("key code 36", focus)
+        self.assertIn("exists process", paste)
+        self.assertLess(paste.index("AXTextArea"), paste.index("keystroke"))
+        self.assertLess(paste.index("AXTextField"), paste.index("keystroke"))
+        self.assertLess(paste.index("keystroke"), paste.index("key code 36"))
+        self.assertEqual(paste.count("my frontProcess"), 2)
+        self.assertEqual(paste.count("my requireTextField"), 2)
+        self.assertLess(paste.index("my requireTextField"), paste.index("keystroke"))
+        self.assertLess(paste.rindex("my requireTextField"), paste.index("key code 36"))
+
+    def test_generated_applescript_compiles(self):
+        osacompile = Path("/usr/bin/osacompile")
+        if not osacompile.exists():
+            self.skipTest("osacompile is not available")
+        script = runpy.run_path(str(BATON))
+        for name in ("DESKTOP_FOCUS_SCRIPT", "DESKTOP_PASTE_SCRIPT"):
+            with self.subTest(name=name):
+                output = self.root / "compiled.scpt"
+                result = subprocess.run(
+                    [str(osacompile), "-o", str(output), "-"],
+                    input=script[name].encode("utf-8"), stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
 
 
 class OpenTests(IsolatedTest):

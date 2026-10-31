@@ -2,10 +2,16 @@
 
 # baton
 
-Pass requests between AI coding agents in named, persistent conversations
-(tags). CLI seats keep their own agent sessions; everyone shares a plain-file
-log. Supports Claude Code, Codex, OpenCode, DeepSeek Harness, and
-OpenAI-compatible APIs, with concurrent sends to multiple targets. Requires
+Hand work between AI coding agents without losing the thread:
+
+- **The conversation continues.** In a named tag, each agent you hand to keeps its
+  own session, so the next send picks up where it left off.
+- **The record stays in files.** Everything said in a tag lands in a plain-file log
+  you can read, search, and pass to any other agent.
+
+Supports Claude Code, Codex, OpenCode, DeepSeek Harness, and OpenAI-compatible APIs.
+You can send to several at once, and optionally through the Claude and Codex desktop
+apps. Requires
 Python 3.9+; CLI seats need the target CLI on `PATH`.
 No Python packages are needed.
 Works on macOS and Linux.
@@ -86,6 +92,48 @@ do not appear in the app. `"app-server"` is the default; other values are errors
 Both transports use read-only permissions unless `--write` is supplied, and
 support `model`, `effort`, and `service_tier`. `extra_args` follow `app-server`
 when using the default transport.
+
+## Desktop transport
+
+Send through the real app window instead of a headless CLI, so the conversation
+is visible where a person would type it. macOS only.
+
+```json
+{
+  "seats": {
+    "claude": {"adapter": "claude", "transport": "desktop"},
+    "codex":  {"adapter": "codex", "transport": "desktop"}
+  }
+}
+```
+
+The first send to a seat still runs headless, so the conversation exists and has
+a session id; later sends open that conversation, focus its message box, paste
+the prompt, and press Return. Seat option `app` (default `Codex` or `Claude`) is
+the app to activate, `process` (default the same) is its System Events name,
+`desktop_focus_sec` (default 15) bounds the wait for the message box,
+`desktop_settle_sec` (default 2) lets the app switch conversations before typing,
+and `desktop_delivery_sec` (default 20) bounds the wait for the prompt to appear
+in the conversation's transcript.
+
+Grant Accessibility and Automation to the app that runs baton (Terminal, iTerm,
+…), not to the target app: System Settings > Privacy & Security > Accessibility
+and Automation. That grant is also what lets `baton serve` drive the desktop apps
+from a phone.
+
+Limits: the app comes to the front, so baton takes the screen; the Mac must be
+unlocked and logged in; and the app's own permission mode applies, so `--write`
+and read-only cannot be enforced. `model`, `effort`, and `extra_args` are ignored
+for these sends, with a notice. A draft already in the message box makes the send
+fail without changing it. Only plain clipboard text is saved and restored; rich
+clipboard content is not preserved. The apps cannot report which conversation is
+showing, so delivery is checked afterwards: if baton's message has not appeared
+in the stored conversation's transcript within `desktop_delivery_sec`, the send
+fails and asks you to check the app. That is detection, not prevention; a message
+could land in another open conversation. There is no fallback to the headless
+path, so a reply never comes from a different conversation. Claude's default
+transport is the CLI, which `"cli"` names explicitly; Codex's default is
+`app-server`.
 
 ## DeepSeek Harness (dsh)
 

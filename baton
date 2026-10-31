@@ -7,6 +7,7 @@ import argparse
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import html
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,6 +63,7 @@ class Request:
     stderr_path: Path
     children: Optional[ChildProcesses] = None
     seat: str = ""
+    home: Optional[Path] = None
 
 
 @dataclass
@@ -229,12 +231,31 @@ def load_config() -> Config:
     for name, options in seats.items():
         if not isinstance(options.get("adapter"), str) or not options["adapter"]:
             raise BatonError("Seat '{}' requires an adapter.".format(name))
-        if options["adapter"] == "codex" and options.get("transport", "app-server") not in (
-            "app-server", "exec",
-        ):
-            raise BatonError("Seat '{}' codex transport must be 'app-server' or 'exec'.".format(name))
+        transport = options.get("transport")
+        if transport == "desktop" and options["adapter"] in ("claude", "codex") \
+                and sys.platform != "darwin":
+            raise BatonError("desktop transport needs macOS")
+        if options["adapter"] == "codex":
+            if "transport" in options and transport not in ("app-server", "exec", "desktop"):
+                raise BatonError(
+                    "Seat '{}' codex transport must be 'app-server', 'exec' or 'desktop'."
+                    .format(name))
+        elif options["adapter"] == "claude":
+            if "transport" in options and transport not in ("desktop", "cli"):
+                raise BatonError(
+                    "Seat '{}' claude transport must be 'cli' or 'desktop'.".format(name))
+        else:
+            if transport is not None and (
+                not isinstance(transport, str) or not transport or "\x00" in transport
+            ):
+                raise BatonError(
+                    "Seat '{}' option 'transport' must be a nonempty string.".format(name))
+            if transport == "desktop":
+                raise BatonError(
+                    "Seat '{}' desktop transport is only for the claude and codex adapters."
+                    .format(name))
         for key in ("model", "effort", "service_tier", "key_env", "agent_read", "agent_write",
-                    "profile", "provider"):
+                    "profile", "provider", "app", "process"):
             if key in options and (
                 not isinstance(options[key], str) or not options[key] or "\x00" in options[key]
             ):
@@ -281,6 +302,22 @@ def load_config() -> Config:
             for key, value in env.items()
         ):
             raise BatonError("Seat '{}' env must map environment names to strings.".format(name))
+        if "desktop_focus_sec" in options or "desktop_settle_sec" in options \
+                or "desktop_delivery_sec" in options:
+            for key in ("desktop_focus_sec", "desktop_settle_sec", "desktop_delivery_sec"):
+                if key not in options:
+                    continue
+                value = options[key]
+                try:
+                    valid_number = (
+                        not isinstance(value, bool) and isinstance(value, (int, float))
+                        and math.isfinite(value) and value > 0
+                    )
+                except OverflowError:
+                    valid_number = False
+                if not valid_number:
+                    raise BatonError(
+                        "Seat '{}' {} must be a positive, finite number.".format(name, key))
     timeout = data.get("timeout_sec", 1800)
     try:
         valid_timeout = (
@@ -456,7 +493,7 @@ class CodexAdapter(Adapter):
         return AdapterError(message, tail)
 
     def run(self, req: Request) -> Reply:
-        if req.options.get("transport", "app-server") == "app-server":
+        if req.options.get("transport") in (None, "app-server", "desktop"):
             return self.app_server(req)
         return self.exec(req)
 
@@ -924,6 +961,500 @@ class OpenAIAdapter(Adapter):
         return Reply(redact(content), None)
 
 
+DESKTOP_JSON_HELPERS = """on jsonText(theValue)
+    if theValue is missing value then return "null"
+    set theText to theValue as text
+    set theText to my replaceText(theText, "\\\\", "\\\\\\\\")
+    set theText to my replaceText(theText, "\\"", "\\\\\\"")
+    set theText to my replaceText(theText, tab, "\\\\t")
+    set theText to my replaceText(theText, linefeed, "\\\\n")
+    set theText to my replaceText(theText, return, "\\\\r")
+    return "\\"" & theText & "\\""
+end jsonText
+
+on replaceText(theText, searchText, replacement)
+    set AppleScript's text item delimiters to searchText
+    set theParts to text items of theText
+    set AppleScript's text item delimiters to replacement
+    set theText to theParts as text
+    set AppleScript's text item delimiters to ""
+    return theText
+end replaceText
+
+on focusedValue(targetProcess)
+    tell application "System Events"
+        try
+            set focusedElement to value of attribute "AXFocusedUIElement" of targetProcess
+            set elementRole to role of focusedElement
+        on error errorMessage number errorNumber
+            if errorNumber is -1728 or errorNumber is -2700 then return missing value
+            error errorMessage number errorNumber
+        end try
+        if elementRole is not "AXTextArea" and elementRole is not "AXTextField" then return missing value
+        set fieldValue to missing value
+        try
+            set fieldValue to value of focusedElement as string
+        on error errorMessage number errorNumber
+            if errorNumber is not -1728 and errorNumber is not -2700 then error errorMessage number errorNumber
+        end try
+        set placeholderValue to missing value
+        try
+            set placeholderValue to value of attribute "AXPlaceholderValue" of focusedElement as string
+        on error errorMessage number errorNumber
+            if errorNumber is not -1728 and errorNumber is not -2700 then error errorMessage number errorNumber
+        end try
+        return {fieldValue, placeholderValue}
+    end tell
+end focusedValue
+"""
+
+DESKTOP_FOCUS_SCRIPT = DESKTOP_JSON_HELPERS + """
+on run argv
+    set processName to item 1 of argv
+    set appName to item 2 of argv
+    set waitSeconds to (item 3 of argv) as real
+    tell application appName to activate
+    set started to current date
+    repeat
+        tell application "System Events"
+            if exists process processName then
+                set targetProcess to first process whose name is processName
+                if frontmost of targetProcess then
+                    set focusData to my focusedValue(targetProcess)
+                    if focusData is not missing value then
+                        return my jsonText(item 1 of focusData) & linefeed & my jsonText(item 2 of focusData)
+                    end if
+                end if
+            end if
+        end tell
+        if (current date) - started is greater than waitSeconds then exit repeat
+        delay 0.1
+    end repeat
+    error "not ready" number 1
+end run
+"""
+
+DESKTOP_PASTE_SCRIPT = """on frontProcess(processName)
+    tell application "System Events"
+        if not (exists process processName) then error "not ready" number 1
+        set targetProcess to first process whose name is processName
+        if not (frontmost of targetProcess) then error "not ready" number 1
+        return targetProcess
+    end tell
+end frontProcess
+
+on requireTextField(targetProcess)
+    tell application "System Events"
+        try
+            set focusedElement to value of attribute "AXFocusedUIElement" of targetProcess
+            set elementRole to role of focusedElement
+        on error errorMessage number errorNumber
+            if errorNumber is -1728 or errorNumber is -2700 then
+                error "not ready" number 1
+            end if
+            error errorMessage number errorNumber
+        end try
+        if elementRole is not "AXTextArea" and elementRole is not "AXTextField" then
+            error "not ready" number 1
+        end if
+    end tell
+end requireTextField
+
+on run argv
+    set processName to item 1 of argv
+    tell application "System Events"
+        set targetProcess to my frontProcess(processName)
+        my requireTextField(targetProcess)
+        keystroke "v" using command down
+        delay 0.3
+        set targetProcess to my frontProcess(processName)
+        my requireTextField(targetProcess)
+        key code 36
+    end tell
+end run
+"""
+
+ACCESSIBILITY_ERRORS = ("-1719", "-25211", "-1743", "assistive access", "補助アクセス")
+ACCESSIBILITY_MESSAGE = (
+    "baton needs Accessibility permission: System Settings > Privacy & Security > "
+    "Accessibility and Automation, for the app that runs baton"
+)
+DELIVERY_FAILED = (
+    "the message did not reach this conversation; check the app, "
+    "it may have gone to another one"
+)
+DESKTOP_POLL_SEC = 0.25
+DESKTOP_QUIET_SEC = 2.0
+DESKTOP_OPEN_TIMEOUT = 30.0
+DESKTOP_CLIPBOARD_ENV = {"LC_ALL": "en_US.UTF-8"}
+
+
+@contextmanager
+def desktop_lock(home: Path, req: Request, seat: str) -> Iterator[None]:
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(str(home / "desktop.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + req.timeout
+        while True:
+            if req.children is not None and req.children.stopped:
+                raise AdapterError("{}: interrupted".format(seat))
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError("{}: timed out after {} seconds".format(seat, req.timeout))
+            time.sleep(min(DESKTOP_POLL_SEC, remaining))
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def desktop_intervals() -> tuple:
+    def number(name: str, default: float) -> float:
+        try:
+            return float(os.environ.get(name, default))
+        except ValueError:
+            return default
+
+    return max(number("BATON_TEST_DESKTOP_POLL_SEC", DESKTOP_POLL_SEC), 0.01), \
+        max(number("BATON_TEST_DESKTOP_QUIET_SEC", DESKTOP_QUIET_SEC), 0.0)
+
+
+def desktop_transcript(adapter_name: str, session_id: str, options: dict) -> Optional[Path]:
+    if not session_id:
+        return None
+    env = child_env(options)
+    if adapter_name == "codex":
+        root = Path(env.get("CODEX_HOME") or "~/.codex").expanduser() / "sessions"
+        suffix = "-" + session_id + ".jsonl"
+        candidates = [
+            path for path in root.rglob("rollout-*.jsonl")
+            if path.is_file() and path.name.endswith(suffix)
+        ]
+    else:
+        root = Path(env.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser() / "projects"
+        name = session_id + ".jsonl"
+        candidates = [
+            folder / name for folder in root.iterdir()
+            if folder.is_dir() and (folder / name).is_file()
+        ] if root.is_dir() else []
+    if not candidates:
+        return None
+    try:
+        return max(candidates, key=lambda path: path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def desktop_tool(req: Request, seat: str, argv: List[str], script: bytes = b"",
+                 timeout: float = 30.0,
+                 env_overrides: Optional[Dict[str, str]] = None) -> tuple:
+    env = child_env(req.options, env_overrides)
+    try:
+        with tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as input_file, \
+                tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as output, \
+                tempfile.NamedTemporaryFile(dir=req.stderr_path.parent, prefix=".io-") as errors:
+            input_file.write(script)
+            input_file.flush()
+            input_file.seek(0)
+            process = None
+            try:
+                start = req.children.start if req.children else subprocess.Popen
+                process = start(
+                    argv, stdin=input_file, stdout=output, stderr=errors,
+                    cwd=str(req.cwd), env=env, start_new_session=True,
+                )
+                if req.children:
+                    req.children.wait(process, timeout)
+                else:
+                    process.wait(timeout=timeout)
+            finally:
+                if process is not None:
+                    if req.children:
+                        req.children.discard(process)
+                    kill_group(process)
+                    process.wait()
+                output.seek(0)
+                output_data = output.read()
+                errors.seek(0)
+                errors_data = errors.read()
+                atomic_write(req.stderr_path, errors_data)
+            return process.returncode, output_data, errors_data.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise AdapterError("{}: timed out waiting for {}".format(seat, argv[0])) from None
+    except OSError as error:
+        raise AdapterError("{}: could not run {}: {}".format(seat, argv[0], error)) from None
+
+
+def clipboard_text(req: Request, seat: str) -> str:
+    status, output, _ = desktop_tool(req, seat, ["pbpaste"], env_overrides=DESKTOP_CLIPBOARD_ENV)
+    if status != 0:
+        raise AdapterError("{}: could not read the clipboard".format(seat))
+    try:
+        return output.decode("utf-8")
+    except UnicodeError:
+        raise AdapterError("{}: could not read the clipboard".format(seat)) from None
+
+
+def set_clipboard(req: Request, seat: str, text: str) -> None:
+    status, _, _ = desktop_tool(req, seat, ["pbcopy"], script=text.encode("utf-8"),
+                                env_overrides=DESKTOP_CLIPBOARD_ENV)
+    if status != 0:
+        raise AdapterError("{}: could not write the clipboard".format(seat))
+
+
+def restore_clipboard(options: dict, text: str) -> str:
+    """Restore via a plain bounded run so an interrupt cannot skip or kill it."""
+    try:
+        result = subprocess.run(
+            ["pbcopy"], input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, timeout=10,
+            env=child_env(options, DESKTOP_CLIPBOARD_ENV),
+        )
+    except subprocess.TimeoutExpired:
+        return "timed out"
+    except OSError as error:
+        return str(error)
+    if result.returncode != 0:
+        return result.stderr.decode("utf-8", "replace").strip() or \
+            "exit status {}".format(result.returncode)
+    return ""
+
+
+def check_osascript(seat: str, status: int, stderr: str) -> None:
+    if status == 0:
+        return
+    lowered = stderr.lower()
+    if any(marker.lower() in lowered for marker in ACCESSIBILITY_ERRORS):
+        raise BatonError(ACCESSIBILITY_MESSAGE)
+    raise AdapterError("{}: could not reach the message box".format(seat))
+
+
+def parse_focus_output(seat: str, output: bytes) -> tuple:
+    lines = output.decode("utf-8", errors="replace").splitlines()
+    try:
+        value = json.loads(lines[0])
+        placeholder = json.loads(lines[1])
+    except (IndexError, ValueError, UnicodeError):
+        raise AdapterError("{}: could not reach the message box".format(seat)) from None
+    if value is not None and not isinstance(value, str):
+        raise AdapterError("{}: could not reach the message box".format(seat))
+    if placeholder is not None and not isinstance(placeholder, str):
+        raise AdapterError("{}: could not reach the message box".format(seat))
+    return value, placeholder
+
+
+def focus_message_box(req: Request, seat: str, app: str, process: str, seconds: float) -> None:
+    status, output, stderr = desktop_tool(
+        req, seat, ["osascript", "-", process, app, str(seconds)],
+        script=DESKTOP_FOCUS_SCRIPT.encode("utf-8"),
+        timeout=float(seconds) + 10.0,
+    )
+    check_osascript(seat, status, stderr)
+    value, placeholder = parse_focus_output(seat, output)
+    if value is None:
+        raise AdapterError("{}: could not reach the message box".format(seat))
+    if value.strip() and value.strip() != (placeholder or "").strip():
+        raise AdapterError("{}: the app has an unsent draft".format(seat))
+
+
+def paste_message(req: Request, seat: str, process: str) -> None:
+    status, _, stderr = desktop_tool(
+        req, seat, ["osascript", "-", process],
+        script=DESKTOP_PASTE_SCRIPT.encode("utf-8"),
+    )
+    check_osascript(seat, status, stderr)
+
+
+def transcript_line(raw: bytes) -> Optional[dict]:
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def event_text(event: dict) -> str:
+    message = event.get("message")
+    value = message.get("content") if isinstance(message, dict) else event.get("content")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(
+            block["text"] for block in value
+            if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def prompt_needle(prompt: str) -> str:
+    return " ".join(prompt[-200:].split())
+
+
+def matches_prompt(needle: str, text: str) -> bool:
+    return needle in " ".join(text.split())
+
+
+def reply_deadline_check(seat: str, req: Request, deadline: float,
+                         delivery_deadline: float, matched: bool) -> None:
+    if req.children is not None and req.children.stopped:
+        raise AdapterError("{}: interrupted".format(seat))
+    now = time.monotonic()
+    if now >= deadline:
+        raise AdapterError("{}: timed out after {} seconds".format(seat, req.timeout))
+    if not matched and now >= delivery_deadline:
+        raise AdapterError("{}: {}".format(seat, DELIVERY_FAILED))
+
+
+def wait_for_codex_reply(req: Request, path: Path, offset: int, seat: str,
+                         deadline: float, delivery_deadline: float, poll: float) -> str:
+    needle = prompt_needle(req.prompt)
+    matched = False
+    buffer = b""
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while True:
+            chunk = stream.read()
+            if chunk:
+                buffer += chunk
+            lines = buffer.split(b"\n")
+            buffer = lines.pop()
+            for raw in lines:
+                event = transcript_line(raw)
+                if event is None or event.get("type") != "event_msg":
+                    continue
+                payload = event.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                kind = payload.get("type")
+                if not matched:
+                    message = payload.get("message")
+                    if kind == "user_message" and isinstance(message, str) \
+                            and matches_prompt(needle, message):
+                        matched = True
+                    continue
+                if kind == "turn_aborted":
+                    raise AdapterError("{}: the app aborted the turn".format(seat))
+                if kind == "task_complete":
+                    reply = payload.get("last_agent_message")
+                    return reply if isinstance(reply, str) else ""
+            reply_deadline_check(seat, req, deadline, delivery_deadline, matched)
+            time.sleep(min(poll, max(deadline - time.monotonic(), 0.01)))
+
+
+def wait_for_claude_reply(req: Request, path: Path, offset: int, seat: str,
+                          deadline: float, delivery_deadline: float, poll: float,
+                          quiet: float) -> str:
+    needle = prompt_needle(req.prompt)
+    matched = False
+    groups = {}
+    order = 0
+    buffer = b""
+    last_growth = time.monotonic()
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while True:
+            chunk = stream.read()
+            if chunk:
+                buffer += chunk
+                last_growth = time.monotonic()
+            lines = buffer.split(b"\n")
+            buffer = lines.pop()
+            for raw in lines:
+                event = transcript_line(raw)
+                if event is None:
+                    continue
+                if not matched:
+                    if event.get("type") == "user" and matches_prompt(needle, event_text(event)):
+                        matched = True
+                    continue
+                if event.get("type") != "assistant":
+                    continue
+                message = event.get("message")
+                if not isinstance(message, dict):
+                    continue
+                order += 1
+                identifier = message.get("id")
+                key = identifier if isinstance(identifier, str) and identifier else "line-{}".format(order)
+                group = groups.setdefault(key, {"order": order, "texts": [], "end": False})
+                group["order"] = order
+                content = message.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "text" \
+                                and isinstance(block.get("text"), str):
+                            group["texts"].append(block["text"])
+                if message.get("stop_reason") == "end_turn":
+                    group["end"] = True
+            if groups:
+                newest = max(groups.values(), key=lambda group: group["order"])
+                if newest["end"] and newest["texts"] \
+                        and time.monotonic() - last_growth >= quiet:
+                    return "\n".join(newest["texts"])
+            reply_deadline_check(seat, req, deadline, delivery_deadline, matched)
+            time.sleep(min(poll, max(deadline - time.monotonic(), 0.01)))
+
+
+def desktop_send(adapter: Adapter, req: Request) -> Reply:
+    if sys.platform != "darwin":
+        raise AdapterError("desktop transport needs macOS")
+    seat = req.seat or adapter.name
+    options = req.options
+    app = options.get("app") or ("Codex" if adapter.name == "codex" else "Claude")
+    process = options.get("process") or app
+    focus = options.get("desktop_focus_sec", 15)
+    settle = options.get("desktop_settle_sec", 2)
+    delivery = options.get("desktop_delivery_sec", 20)
+    home = req.home or Path(os.environ.get("BATON_HOME", "~/.baton")).expanduser()
+    session_id = req.session_id or ""
+    print("baton: {}: the app's own permission mode applies".format(seat), file=sys.stderr)
+    if req.model is not None or req.effort is not None or options.get("extra_args"):
+        print("baton: {}: model, effort and extra_args are ignored for the desktop transport"
+              .format(seat), file=sys.stderr)
+    with desktop_lock(home, req, seat):
+        if req.children is not None and req.children.stopped:
+            raise AdapterError("{}: interrupted".format(seat))
+        path = desktop_transcript(adapter.name, session_id, options)
+        if path is None:
+            raise AdapterError("{}: no transcript for session {}".format(seat, session_id))
+        try:
+            offset = path.stat().st_size
+        except OSError:
+            raise AdapterError("{}: no transcript for session {}".format(seat, session_id)) from None
+        try:
+            if adapter.name == "codex":
+                open_codex_thread(session_id, timeout=DESKTOP_OPEN_TIMEOUT)
+            else:
+                open_claude_session(session_id, str(req.cwd), options)
+        except BatonError as error:
+            raise AdapterError("{}: {}".format(seat, error)) from None
+        saved = clipboard_text(req, seat)
+        try:
+            set_clipboard(req, seat, req.prompt)
+            time.sleep(float(settle))
+            focus_message_box(req, seat, app, process, focus)
+            paste_message(req, seat, process)
+        finally:
+            problem = restore_clipboard(options, saved)
+            if problem:
+                print("baton: {}: could not restore the clipboard: {}".format(seat, problem),
+                      file=sys.stderr)
+    poll, quiet = desktop_intervals()
+    started = time.monotonic()
+    deadline = started + req.timeout
+    delivery_deadline = min(deadline, started + float(delivery))
+    if adapter.name == "codex":
+        text = wait_for_codex_reply(req, path, offset, seat, deadline, delivery_deadline, poll)
+    else:
+        text = wait_for_claude_reply(req, path, offset, seat, deadline, delivery_deadline,
+                                     poll, quiet)
+    return Reply(text, session_id)
+
+
 ADAPTERS = {
     "codex": CodexAdapter(), "claude": ClaudeAdapter(), "opencode": OpenCodeAdapter(),
     "openai": OpenAIAdapter(), "dsh": DshAdapter(),
@@ -1024,7 +1555,10 @@ def require_seat(name: str, config: Config) -> None:
 
 
 def run_adapter(adapter: Adapter, req: Request) -> Reply:
-    reply = adapter.run(req)
+    if req.options.get("transport") == "desktop" and req.session_id:
+        reply = desktop_send(adapter, req)
+    else:
+        reply = adapter.run(req)
     if not reply.text.strip():
         raise adapter.fail(req, "empty reply")
     if adapter.stateful and (
@@ -1148,6 +1682,7 @@ def send(args: argparse.Namespace, home: Path, config: Config) -> int:
                 options=options, timeout=config.timeout_sec,
                 stderr_path=directory / (".stderr.{}.log".format(target)),
                 seat=target,
+                home=home,
             )))
         pending = directory / "msgs" / request.filename()
         responses = []
@@ -2119,6 +2654,46 @@ def serve(args: argparse.Namespace, home: Path, config: Config) -> None:
         server.server_close()
 
 
+def open_codex_thread(session_id: str, timeout: Optional[float] = None) -> None:
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    options = {} if timeout is None else {"timeout": timeout}
+    try:
+        subprocess.run([opener, "codex://threads/" + session_id], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise BatonError("Could not open codex thread: {}".format(error)) from None
+
+
+def open_claude_session(session_id: str, cwd: str, options: dict) -> None:
+    try:
+        master, slave = pty.openpty()
+        try:
+            argv = ["claude", "--desktop", "--resume", session_id]
+            process = subprocess.Popen(
+                argv, stdin=slave, stdout=slave, stderr=subprocess.DEVNULL,
+                cwd=cwd, env=child_env(options), start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 30
+                while process.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, 30)
+                    readable, _, _ = select.select([master], [], [], min(0.1, remaining))
+                    if readable:
+                        os.read(master, 65536)
+                if process.returncode != 0:
+                    raise subprocess.CalledProcessError(process.returncode, argv)
+            finally:
+                kill_group(process)
+                process.wait()
+        finally:
+            os.close(slave)
+            os.close(master)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise BatonError("Could not open claude session: {}".format(error)) from None
+
+
 def open_tag(args: argparse.Namespace, home: Path, config: Config) -> None:
     tag = validate_tag(args.tag)
     if args.seat:
@@ -2133,40 +2708,9 @@ def open_tag(args: argparse.Namespace, home: Path, config: Config) -> None:
                     cwd = read_value(home / tag / "cwd")
                     if not cwd:
                         raise BatonError("No working directory for #{}.".format(tag))
-                    try:
-                        master, slave = pty.openpty()
-                        try:
-                            argv = ["claude", "--desktop", "--resume", session_id]
-                            process = subprocess.Popen(
-                                argv, stdin=slave, stdout=slave, stderr=subprocess.DEVNULL,
-                                cwd=cwd, env=child_env(options), start_new_session=True,
-                            )
-                            try:
-                                deadline = time.monotonic() + 30
-                                while process.poll() is None:
-                                    remaining = deadline - time.monotonic()
-                                    if remaining <= 0:
-                                        raise subprocess.TimeoutExpired(argv, 30)
-                                    readable, _, _ = select.select([master], [], [], min(0.1, remaining))
-                                    if readable:
-                                        os.read(master, 65536)
-                                if process.returncode != 0:
-                                    raise subprocess.CalledProcessError(process.returncode, argv)
-                            finally:
-                                kill_group(process)
-                                process.wait()
-                        finally:
-                            os.close(slave)
-                            os.close(master)
-                    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                        raise BatonError("Could not open claude session: {}".format(error)) from None
+                    open_claude_session(session_id, cwd, options)
                     return
-                opener = "open" if sys.platform == "darwin" else "xdg-open"
-                try:
-                    subprocess.run([opener, "codex://threads/" + session_id], check=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except (OSError, subprocess.CalledProcessError) as error:
-                    raise BatonError("Could not open codex thread: {}".format(error)) from None
+                open_codex_thread(session_id)
                 return
     raise BatonError("No app session in #{}{}.".format(tag, " for " + args.seat if args.seat else ""))
 
@@ -2289,7 +2833,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         message = "output pipe closed" if isinstance(error, BrokenPipeError) else str(error)
         print("baton: {}".format(message), file=sys.stderr)
     except (BatonError, UnicodeError) as error:
-        print("baton: {}".format(error), file=sys.stderr)
+        message = str(error)
+        print(message if message.startswith("baton ") else "baton: " + message, file=sys.stderr)
     except KeyboardInterrupt:
         print("baton: interrupted", file=sys.stderr)
     return 1
